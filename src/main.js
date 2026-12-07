@@ -1,8 +1,9 @@
 import '@fontsource/barlow/latin-400.css';
 import '@fontsource/barlow/latin-500.css';
 import '@fontsource/barlow/latin-600.css';
-import '@fontsource/barlow-condensed/latin-800-italic.css';
-import '@fontsource/barlow-condensed/latin-900-italic.css';
+import '@fontsource/barlow-condensed/latin-600.css';
+import '@fontsource/barlow-condensed/latin-700.css';
+import '@fontsource/barlow-condensed/latin-800.css';
 import '@fontsource/ibm-plex-mono/latin-400.css';
 import '@fontsource/ibm-plex-mono/latin-500.css';
 import './style.css';
@@ -13,7 +14,7 @@ const $ = (id) => document.getElementById(id);
 const app = $('app'), video = $('vid'), frame = $('frame');
 const shot = $('shot'), fx = $('fx'), blur = $('blur'), card = $('card');
 const MAX_SIDE = 960; // photos are shrunk to this before the AI sees them
-const PINK = '#ff3d9a', PURPLE = '#8a4dff', ORANGE = '#ff9a3d';
+const PINK = '#ff4f8b', TEAL = '#38c6c0';
 const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const pct = (p) => Math.round(p * 100) + '%';
 
@@ -222,7 +223,7 @@ function onFail(m) {
   syncButtons();
 }
 
-// ---------- the glowing mask ----------
+// ---------- the mask overlay ----------
 // From the AI's yes/no mask we build three small pictures per car, once:
 // a tinted fill, a thin outline, and the plain mask (used to clip the moving scan line).
 function layers(mask, box, w, h) {
@@ -255,26 +256,23 @@ function layers(mask, box, w, h) {
   }
   alpha.getContext('2d').putImageData(a, 0, 0);
   edge.getContext('2d').putImageData(e, 0, 0);
-  const tint = (from, to) => {
+  const tint = (color) => {
     const c = mk(), g = c.getContext('2d');
-    const gr = g.createLinearGradient(box[0], box[1], box[2], box[3]);
-    gr.addColorStop(0, from);
-    gr.addColorStop(1, to);
-    g.fillStyle = gr;
+    g.fillStyle = color;
     g.fillRect(0, 0, w, h);
-    // Fine diagonal hatching, like a targeting overlay.
-    g.globalAlpha = 0.35;
-    g.strokeStyle = '#fff';
-    g.lineWidth = 1;
-    g.beginPath();
-    for (let d = -h; d < w; d += 9) { g.moveTo(d, 0); g.lineTo(d + h, h); }
-    g.stroke();
-    g.globalAlpha = 1;
     g.globalCompositeOperation = 'destination-in';
     g.drawImage(alpha, 0, 0);
     return c;
   };
-  return { alpha, edge, fillSel: tint(PINK, ORANGE), fillDim: tint(PURPLE, PURPLE) };
+  const stroke = (color) => {
+    const c = mk(), g = c.getContext('2d');
+    g.fillStyle = color;
+    g.fillRect(0, 0, w, h);
+    g.globalCompositeOperation = 'destination-in';
+    g.drawImage(edge, 0, 0);
+    return c;
+  };
+  return { alpha, edge, fillSel: tint(PINK), fillDim: tint(TEAL), edgeSel: stroke(PINK), edgeDim: stroke(TEAL) };
 }
 
 const tmp = document.createElement('canvas');
@@ -284,12 +282,11 @@ function drawFx(t) {
   const { w, h } = shotSize;
   const g = fx.getContext('2d');
   g.clearRect(0, 0, w, h);
-  const pulse = calm ? 0.5 : 0.5 + 0.5 * Math.sin(t / 380);
   cars.forEach((c, i) => {
     const on = i === sel;
     g.globalCompositeOperation = 'source-over';
     g.shadowBlur = 0;
-    g.globalAlpha = on ? 0.3 + 0.12 * pulse : 0.2;
+    g.globalAlpha = on ? 0.26 : 0.16;
     g.drawImage(on ? c.fillSel : c.fillDim, 0, 0);
     if (!c.result && scanning && !calm) {
       // A bright line sweeping down the car while CLIP is thinking.
@@ -299,11 +296,8 @@ function drawFx(t) {
       const y = c.box[1] - band + ((t / 1100) % 1) * (bh + band);
       q.globalCompositeOperation = 'source-over';
       q.clearRect(0, 0, w, h);
-      const gr = q.createLinearGradient(0, y, 0, y + band);
-      gr.addColorStop(0, 'rgba(255,255,255,0)');
-      gr.addColorStop(1, 'rgba(255,255,255,.85)');
-      q.fillStyle = gr;
-      q.fillRect(c.box[0], y, c.box[2] - c.box[0] + 1, band);
+      q.fillStyle = 'rgba(255,255,255,.9)';
+      q.fillRect(c.box[0], y + band - Math.max(2, band * 0.12), c.box[2] - c.box[0] + 1, Math.max(2, band * 0.12));
       q.globalCompositeOperation = 'destination-in';
       q.drawImage(c.alpha, 0, 0);
       g.globalAlpha = 1;
@@ -311,11 +305,8 @@ function drawFx(t) {
       g.drawImage(tmp, 0, 0);
       g.globalCompositeOperation = 'source-over';
     }
-    g.globalAlpha = on ? 1 : 0.75;
-    g.shadowColor = on ? PINK : PURPLE;
-    g.shadowBlur = (on ? 12 + 10 * pulse : 8) * (w / 640);
-    g.drawImage(c.edge, 0, 0);
-    g.drawImage(c.edge, 0, 0);
+    g.globalAlpha = on ? 1 : 0.8;
+    g.drawImage(on ? c.edgeSel : c.edgeDim, 0, 0);
   });
   g.globalAlpha = 1;
   g.shadowBlur = 0;

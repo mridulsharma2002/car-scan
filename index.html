@@ -7,7 +7,7 @@
 <meta name="description" content="Point your phone at a car. AI running in your browser outlines it, guesses the make and model, grades its condition and estimates what it's worth.">
 <meta property="og:title" content="Car Scan · point at a car, get its street value">
 <meta property="og:description" content="A video-game style car scanner that runs in your browser: outlines the car, names it, grades its condition and estimates its value.">
-<meta name="theme-color" content="#12081f">
+<meta name="theme-color" content="#0a0a0b">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 </head>
 <body>
@@ -28,9 +28,6 @@
     <div class="preview" aria-hidden="true">
       <svg viewBox="0 0 420 200" class="pv-car">
         <defs>
-          <linearGradient id="pvg" x1="0" y1="0" x2="1" y2="1">
-            <stop offset="0" stop-color="#ff3d9a"/><stop offset="1" stop-color="#ff9a3d"/>
-          </linearGradient>
           <clipPath id="pvc"><path d="M22 138c-6-2-9-8-8-16l4-18c2-8 8-13 17-15l62-12 46-34c9-7 19-10 31-10h78c13 0 24 4 34 12l40 32 52 11c12 3 19 10 20 22l1 14c0 8-4 13-11 14h-22a36 36 0 0 0-72 0H142a36 36 0 0 0-72 0z"/></clipPath>
         </defs>
         <path class="pv-fill" d="M22 138c-6-2-9-8-8-16l4-18c2-8 8-13 17-15l62-12 46-34c9-7 19-10 31-10h78c13 0 24 4 34 12l40 32 52 11c12 3 19 10 20 22l1 14c0 8-4 13-11 14h-22a36 36 0 0 0-72 0H142a36 36 0 0 0-72 0z"/>
@@ -56,7 +53,7 @@
   <section class="how">
     <h2>What happens when you scan</h2>
     <ol>
-      <li><b>Find the car.</b><span>A segmentation model marks every pixel that belongs to a vehicle. That's the glowing outline.</span></li>
+      <li><b>Find the car.</b><span>A segmentation model marks every pixel that belongs to a vehicle. That's the outline you see.</span></li>
       <li><b>Name it.</b><span>CLIP, a model that matches pictures to sentences, compares the car with about 100 common cars and picks the closest.</span></li>
       <li><b>Grade it.</b><span>The same model is asked: clean, scratched, dented, rusty or wrecked?</span></li>
       <li><b>Price it.</b><span>Sticker price from a small built-in table, minus age, times condition. A rough estimate with a range.</span></li>
