@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Car Scan</title>
+<meta name="description" content="Point your phone at a car. AI running in your browser outlines it, guesses the make and model, grades its condition and estimates what it's worth.">
+<meta property="og:title" content="Car Scan · point at a car, get its street value">
+<meta property="og:description" content="A video-game style car scanner that runs in your browser: outlines the car, names it, grades its condition and estimates its value.">
+<meta name="theme-color" content="#12081f">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<main id="home" class="home">
+  <div class="sky" aria-hidden="true"></div>
+  <header class="hero">
+    <div class="hero-text">
+      <p class="kicker">mini project · <a href="https://mridulmerges.ca">mridulmerges</a></p>
+      <h1>Car<br>Scan</h1>
+      <p class="lede">Point your phone at a car. It lights up, and you get what it is, what shape it's in and what it's worth, like scanning a ride in an open-world game.</p>
+      <div class="cta">
+        <button class="btn primary" id="goCam"><span>Open camera</span></button>
+        <button class="btn" id="goUpload"><span>Upload a photo</span></button>
+      </div>
+      <p class="fine">Runs in your browser. Your photos never leave your device.</p>
+    </div>
+
+    <div class="preview" aria-hidden="true">
+      <svg viewBox="0 0 420 200" class="pv-car">
+        <defs>
+          <linearGradient id="pvg" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0" stop-color="#ff3d9a"/><stop offset="1" stop-color="#ff9a3d"/>
+          </linearGradient>
+          <clipPath id="pvc"><path d="M22 138c-6-2-9-8-8-16l4-18c2-8 8-13 17-15l62-12 46-34c9-7 19-10 31-10h78c13 0 24 4 34 12l40 32 52 11c12 3 19 10 20 22l1 14c0 8-4 13-11 14h-22a36 36 0 0 0-72 0H142a36 36 0 0 0-72 0z"/></clipPath>
+        </defs>
+        <path class="pv-fill" d="M22 138c-6-2-9-8-8-16l4-18c2-8 8-13 17-15l62-12 46-34c9-7 19-10 31-10h78c13 0 24 4 34 12l40 32 52 11c12 3 19 10 20 22l1 14c0 8-4 13-11 14h-22a36 36 0 0 0-72 0H142a36 36 0 0 0-72 0z"/>
+        <g clip-path="url(#pvc)"><rect class="pv-sweep" x="0" y="-40" width="420" height="34"/></g>
+        <path class="pv-line" d="M22 138c-6-2-9-8-8-16l4-18c2-8 8-13 17-15l62-12 46-34c9-7 19-10 31-10h78c13 0 24 4 34 12l40 32 52 11c12 3 19 10 20 22l1 14c0 8-4 13-11 14h-22a36 36 0 0 0-72 0H142a36 36 0 0 0-72 0z"/>
+        <path class="pv-line thin" d="M150 76l40-30c6-4 12-6 20-6h30v36zM252 40h22c9 0 17 3 24 9l34 27h-80z"/>
+        <circle class="pv-line" cx="106" cy="140" r="26"/><circle class="pv-line" cx="320" cy="140" r="26"/>
+      </svg>
+      <div class="pv-card">
+        <p><i>Vehicle</i><b>Sample sedan</b></p>
+        <p><i>Condition</i><b>Good</b></p>
+        <p><i>Street value</i><b class="cash">$18,400</b></p>
+      </div>
+      <p class="pv-note mono">illustration, not a real scan</p>
+    </div>
+  </header>
+
+  <section class="demos" id="demos" hidden>
+    <h2>No car nearby? Try one of these</h2>
+    <div class="demo-row" id="demoRow"></div>
+  </section>
+
+  <section class="how">
+    <h2>What happens when you scan</h2>
+    <ol>
+      <li><b>Find the car.</b><span>A segmentation model marks every pixel that belongs to a vehicle. That's the glowing outline.</span></li>
+      <li><b>Name it.</b><span>CLIP, a model that matches pictures to sentences, compares the car with about 100 common cars and picks the closest.</span></li>
+      <li><b>Grade it.</b><span>The same model is asked: clean, scratched, dented, rusty or wrecked?</span></li>
+      <li><b>Price it.</b><span>Sticker price from a small built-in table, minus age, times condition. A rough estimate with a range.</span></li>
+    </ol>
+    <p class="fine"><b>Honest bit:</b> the make and model is a best guess and is often wrong on look-alike cars. The price is an <b>estimated value, not Kelley Blue Book</b>, and no pricing service is contacted. Don't buy or sell a car off this.</p>
+  </section>
+
+  <footer>
+    <p>Inspired by GTA. Not made by or affiliated with Rockstar Games. Not affiliated with Kelley Blue Book.</p>
+    <p>Models: <a href="https://huggingface.co/Xenova/detr-resnet-50-panoptic">DETR panoptic</a> (Apache-2.0) and <a href="https://huggingface.co/Xenova/clip-vit-base-patch32">CLIP ViT-B/32</a> (MIT) via <a href="https://github.com/huggingface/transformers.js">Transformers.js</a>. Built by <a href="https://mridulmerges.ca">@mridulmerges</a>.</p>
+  </footer>
+</main>
+
+<div id="app" class="app" hidden>
+  <div class="stage" id="stage">
+    <video id="vid" playsinline muted autoplay></video>
+    <canvas id="blur" class="blur" aria-hidden="true"></canvas>
+    <div class="tint" aria-hidden="true"></div>
+    <div class="frame" id="frame" hidden>
+      <canvas id="shot"></canvas>
+      <canvas id="fx"></canvas>
+      <div id="targets"></div>
+    </div>
+    <div class="reticle" id="reticle" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+  </div>
+
+  <div class="top">
+    <button class="chip back" id="back" aria-label="Back">←</button>
+    <div class="status">
+      <b>Car Scan</b>
+      <span id="stat" class="mono">starting…</span>
+    </div>
+  </div>
+
+  <div class="load" id="load" hidden>
+    <p id="loadMsg">Loading the AI…</p>
+    <div class="bar"><i id="loadBar"></i></div>
+    <p class="fine" id="loadSub">About 200 MB the first time, then it's cached. Use Wi-Fi.</p>
+  </div>
+
+  <div class="gate" id="gate" hidden>
+    <h2 id="gateTitle"></h2>
+    <p id="gateText"></p>
+    <button class="btn primary" id="gateGo"><span>Upload a photo</span></button>
+  </div>
+
+  <aside class="card" id="card" hidden aria-live="polite">
+    <div class="card-head">
+      <span class="tag" id="cardTag">Vehicle scanned</span>
+      <span class="mono" id="cardIdx"></span>
+    </div>
+    <div class="row veh">
+      <label>Vehicle</label>
+      <h2 id="vName">—</h2>
+      <p class="mono sub" id="vSub"></p>
+      <div class="match"><div class="meter"><i id="vBar"></i></div><span class="mono" id="vPct"></span></div>
+      <p class="alts" id="vAlts"></p>
+    </div>
+    <div class="row cond">
+      <label>Condition</label>
+      <div class="cond-line"><b id="cGrade">—</b><span class="pips" id="cPips"><i></i><i></i><i></i><i></i><i></i></span></div>
+      <p class="mono sub" id="cWhy"></p>
+    </div>
+    <div class="row value">
+      <label>Street value</label>
+      <div class="price" id="price">$0</div>
+      <p class="mono sub" id="range"></p>
+    </div>
+    <p class="fine">Estimated value — not Kelley Blue Book. A guess from a photo and a simple formula.</p>
+  </aside>
+
+  <div class="bottom" id="bottom">
+    <button class="chip" id="photoBtn">Photo</button>
+    <button class="shutter" id="scanBtn"><span id="scanLbl">Scan</span></button>
+    <button class="chip" id="flipBtn" hidden>Flip</button>
+  </div>
+
+  <p class="legal">Inspired by GTA. Not made by or affiliated with Rockstar Games.</p>
+  <input type="file" id="file" accept="image/*" hidden>
+</div>
+
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>
