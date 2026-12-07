@@ -1,0 +1,280 @@
+// Runs the AI off the main thread so the camera and the HUD stay smooth.
+// Three steps per photo:
+//   1. find and cut out every vehicle (segmentation)
+//   2. ask CLIP which car on our list it looks most like, and roughly which years
+//   3. ask CLIP what shape it is in
+// Models are fetched from Hugging Face the first time and cached by the browser.
+// Everything runs on WebAssembly (CPU): slower than a GPU, but it behaves the same everywhere.
+import {
+  env, pipeline, AutoModel, AutoTokenizer, AutoProcessor,
+  CLIPTextModelWithProjection, CLIPVisionModelWithProjection, RawImage, Tensor,
+} from '@huggingface/transformers';
+import { CARS, CONDITIONS, carPrompt, erasFor, eraPrompt } from './catalog.js';
+
+const SEG_MODEL = 'Xenova/detr-resnet-50-panoptic'; // Apache-2.0, ~45 MB quantized
+const CLIP_MODEL = 'Xenova/clip-vit-base-patch32'; // MIT, ~150 MB quantized (text + vision)
+// Optional: a YOLO-seg ONNX exported by notebooks/train_car_scanner.ipynb.
+// If public/models/car-seg/config.json exists, it replaces DETR (smaller and much faster).
+const LOCAL_SEG = 'car-seg';
+const VEHICLES = new Set(['car', 'truck']); // COCO calls pickups "truck"
+const MAX_CARS = 4;
+
+env.allowLocalModels = false;
+
+let seg = null; // { kind: 'detr' | 'yolo', ... }
+let tokenizer, textModel, processor, visionModel;
+let carEmb = null, condEmb = null;
+const eraEmb = new Map();
+
+const post = (m, t) => self.postMessage(m, t || []);
+const progress = (p) => {
+  if (p.status === 'progress' && p.total) post({ type: 'progress', file: `${p.name}/${p.file}`, loaded: p.loaded, total: p.total });
+};
+
+// ---------- loading ----------
+async function findLocalSeg() {
+  try {
+    const r = await fetch(`/models/${LOCAL_SEG}/config.json`, { cache: 'no-cache' });
+    if (!r.ok || !/json/.test(r.headers.get('content-type') || '')) return null;
+    const cfg = await r.json();
+    return cfg?.id2label ? cfg : null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadSeg() {
+  const cfg = await findLocalSeg();
+  if (cfg) {
+    post({ type: 'stage', text: 'Loading your YOLO car finder…' });
+    env.allowLocalModels = true;
+    env.allowRemoteModels = false;
+    try {
+      const model = await AutoModel.from_pretrained(LOCAL_SEG, { device: 'wasm', dtype: 'fp32', progress_callback: progress });
+      const ids = Object.entries(cfg.id2label).filter(([, n]) => VEHICLES.has(n)).map(([i]) => +i);
+      if (!ids.length) throw new Error('the local model has no car or truck class');
+      seg = { kind: 'yolo', model, ids, names: cfg.id2label, size: cfg.imgsz || 640 };
+      return;
+    } catch (err) {
+      // A broken local model should not take the whole app down: fall back to DETR.
+      post({ type: 'note', text: 'Local YOLO model failed, using DETR: ' + String(err?.message || err) });
+    } finally {
+      env.allowLocalModels = false;
+      env.allowRemoteModels = true;
+    }
+  }
+  post({ type: 'stage', text: 'Loading the car finder…' });
+  const run = await pipeline('image-segmentation', SEG_MODEL, { device: 'wasm', dtype: 'q8', progress_callback: progress });
+  seg = { kind: 'detr', run };
+}
+
+async function embedText(texts) {
+  const out = [];
+  for (let i = 0; i < texts.length; i += 16) {
+    const inputs = tokenizer(texts.slice(i, i + 16), { padding: true, truncation: true });
+    const { text_embeds } = await textModel(inputs);
+    const d = text_embeds.dims[1];
+    for (let r = 0; r < text_embeds.dims[0]; r++) out.push(unit(text_embeds.data.slice(r * d, (r + 1) * d)));
+  }
+  return out;
+}
+
+async function load() {
+  try {
+    await loadSeg();
+    post({ type: 'stage', text: 'Loading the car expert (CLIP)…' });
+    const opts = { device: 'wasm', dtype: 'q8', progress_callback: progress };
+    tokenizer = await AutoTokenizer.from_pretrained(CLIP_MODEL, { progress_callback: progress });
+    processor = await AutoProcessor.from_pretrained(CLIP_MODEL, { progress_callback: progress });
+    textModel = await CLIPTextModelWithProjection.from_pretrained(CLIP_MODEL, opts);
+    visionModel = await CLIPVisionModelWithProjection.from_pretrained(CLIP_MODEL, opts);
+    post({ type: 'stage', text: `Teaching it ${CARS.length} cars…` });
+    carEmb = await embedText(CARS.map(carPrompt));
+    condEmb = await embedText(CONDITIONS.map((c) => c.prompt));
+    post({ type: 'ready', segmenter: seg.kind });
+  } catch (err) {
+    post({ type: 'error', message: String(err?.message || err) });
+  }
+}
+
+// ---------- small maths ----------
+function unit(v) {
+  let s = 0;
+  for (let i = 0; i < v.length; i++) s += v[i] * v[i];
+  s = Math.sqrt(s) || 1;
+  const o = new Float32Array(v.length);
+  for (let i = 0; i < v.length; i++) o[i] = v[i] / s;
+  return o;
+}
+// CLIP's way of turning "how alike are these" into percentages (its logit scale is 100).
+function softmaxSim(img, embs) {
+  const z = embs.map((e) => {
+    let d = 0;
+    for (let i = 0; i < e.length; i++) d += e[i] * img[i];
+    return d * 100;
+  });
+  const mx = Math.max(...z);
+  const ex = z.map((v) => Math.exp(v - mx));
+  const sum = ex.reduce((a, b) => a + b, 0);
+  return ex.map((v) => v / sum);
+}
+function boxOf(mask, w, h) {
+  let x0 = w, y0 = h, x1 = -1, y1 = -1, area = 0;
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (mask[y * w + x]) {
+        area++;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
+  }
+  return { box: [x0, y0, x1, y1], area };
+}
+
+// ---------- step 1a: DETR panoptic (the default) ----------
+async function segmentDetr(image) {
+  const parts = await seg.run(image, { threshold: 0.6 });
+  const { width: w, height: h } = image;
+  const found = [];
+  for (const p of parts) {
+    if (!VEHICLES.has(p.label)) continue;
+    const mask = new Uint8Array(p.mask.data.buffer.slice(0));
+    found.push({ label: p.label, score: p.score, mask, ...boxOf(mask, w, h) });
+  }
+  return found;
+}
+
+// ---------- step 1b: YOLO-seg (your own export from the notebook) ----------
+// Standard Ultralytics ONNX layout: output0 = [1, 4 + classes + 32, N] boxes, class scores
+// and 32 mask weights per candidate; output1 = [1, 32, mh, mw] mask "prototypes".
+async function segmentYolo(image) {
+  const S = seg.size;
+  const { width: w, height: h } = image;
+  const r = Math.min(S / w, S / h);
+  const nw = Math.round(w * r), nh = Math.round(h * r);
+  const px = (S - nw) >> 1, py = (S - nh) >> 1;
+  const small = await image.clone().resize(nw, nh);
+  const input = new Float32Array(3 * S * S).fill(114 / 255); // grey letterbox bars
+  for (let y = 0; y < nh; y++) {
+    for (let x = 0; x < nw; x++) {
+      const s = (y * nw + x) * 3, d = (y + py) * S + x + px;
+      for (let c = 0; c < 3; c++) input[c * S * S + d] = small.data[s + c] / 255;
+    }
+  }
+  const { inputNames, outputNames } = seg.model.sessions.model;
+  const out = await seg.model({ [inputNames[0]]: new Tensor('float32', input, [1, 3, S, S]) });
+  const det = out[outputNames[0]], proto = out[outputNames[1]];
+  const [, C, N] = det.dims;
+  const [, K, mh, mw] = proto.dims;
+  const nc = C - 4 - K;
+  const D = det.data, P = proto.data;
+
+  let cand = [];
+  for (let i = 0; i < N; i++) {
+    let best = 0, cls = -1;
+    for (const id of seg.ids) {
+      const s = D[(4 + id) * N + i];
+      if (s > best) { best = s; cls = id; }
+    }
+    if (best < 0.35) continue;
+    const cx = D[i], cy = D[N + i], bw = D[2 * N + i], bh = D[3 * N + i];
+    cand.push({ i, cls, score: best, b: [cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2] });
+  }
+  cand.sort((a, b) => b.score - a.score);
+  const iou = (a, b) => {
+    const iw = Math.min(a[2], b[2]) - Math.max(a[0], b[0]), ih = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+    if (iw <= 0 || ih <= 0) return 0;
+    const inter = iw * ih;
+    return inter / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter);
+  };
+  const keep = [];
+  for (const c of cand) if (!keep.some((k) => iou(k.b, c.b) > 0.5)) keep.push(c);
+
+  const found = [];
+  for (const c of keep.slice(0, 12)) {
+    // Low-res mask for this car = sigmoid(sum of prototypes x its 32 weights).
+    const m = new Float32Array(mh * mw);
+    for (let k = 0; k < K; k++) {
+      const wk = D[(4 + nc + k) * N + c.i];
+      const off = k * mh * mw;
+      for (let j = 0; j < m.length; j++) m[j] += wk * P[off + j];
+    }
+    // Back to photo pixels, inside the box only, with smooth (bilinear) edges.
+    const x0 = Math.max(0, Math.floor((c.b[0] - px) / r)), y0 = Math.max(0, Math.floor((c.b[1] - py) / r));
+    const x1 = Math.min(w - 1, Math.ceil((c.b[2] - px) / r)), y1 = Math.min(h - 1, Math.ceil((c.b[3] - py) / r));
+    const mask = new Uint8Array(w * h);
+    const sx = mw / S, sy = mh / S;
+    for (let y = y0; y <= y1; y++) {
+      const fy = Math.min(mh - 1.001, Math.max(0, (y * r + py) * sy - 0.5));
+      const iy = fy | 0, ty = fy - iy;
+      for (let x = x0; x <= x1; x++) {
+        const fx = Math.min(mw - 1.001, Math.max(0, (x * r + px) * sx - 0.5));
+        const ix = fx | 0, tx = fx - ix;
+        const a = iy * mw + ix;
+        const v = (m[a] * (1 - tx) + m[a + 1] * tx) * (1 - ty) + (m[a + mw] * (1 - tx) + m[a + mw + 1] * tx) * ty;
+        if (v > 0) mask[y * w + x] = 255; // logit > 0 means probability > 50%
+      }
+    }
+    const bb = boxOf(mask, w, h);
+    if (bb.area) found.push({ label: seg.names[c.cls], score: c.score, mask, ...bb });
+  }
+  return found;
+}
+
+// ---------- steps 2 and 3: CLIP ----------
+async function identify(image, box) {
+  const { width: w, height: h } = image;
+  const padX = (box[2] - box[0]) * 0.06, padY = (box[3] - box[1]) * 0.06;
+  const crop = await image.clone().crop([
+    Math.max(0, Math.floor(box[0] - padX)), Math.max(0, Math.floor(box[1] - padY)),
+    Math.min(w - 1, Math.ceil(box[2] + padX)), Math.min(h - 1, Math.ceil(box[3] + padY)),
+  ]);
+  const { image_embeds } = await visionModel(await processor(crop));
+  const img = unit(image_embeds.data);
+
+  const p = softmaxSim(img, carEmb);
+  const guesses = p.map((v, i) => ({ i, p: v })).sort((a, b) => b.p - a.p).slice(0, 3);
+
+  const car = CARS[guesses[0].i];
+  const eras = erasFor(car);
+  if (!eraEmb.has(guesses[0].i)) eraEmb.set(guesses[0].i, await embedText(eras.map((e) => eraPrompt(car, e))));
+  const ep = softmaxSim(img, eraEmb.get(guesses[0].i));
+  const ei = ep.indexOf(Math.max(...ep));
+
+  return { guesses, years: eras[ei], yearsP: ep[ei], cond: softmaxSim(img, condEmb) };
+}
+
+// ---------- one photo ----------
+async function scan(m) {
+  const t0 = performance.now();
+  const image = new RawImage(m.rgba, m.w, m.h, 4).rgb();
+  let found = seg.kind === 'yolo' ? await segmentYolo(image) : await segmentDetr(image);
+  // Ignore specks (cars far down the street), biggest first.
+  found = found.filter((f) => f.area > m.w * m.h * 0.012).sort((a, b) => b.area - a.area).slice(0, MAX_CARS);
+  const tSeg = performance.now() - t0;
+  post(
+    { type: 'masks', id: m.id, w: m.w, h: m.h, ms: tSeg, cars: found.map((f) => ({ label: f.label, score: f.score, box: f.box, mask: f.mask })) },
+    found.map((f) => f.mask.buffer),
+  );
+  for (let i = 0; i < found.length; i++) {
+    const r = await identify(image, found[i].box);
+    post({ type: 'car', id: m.id, index: i, ...r });
+  }
+  post({ type: 'done', id: m.id, ms: performance.now() - t0, segMs: tSeg, count: found.length });
+}
+
+self.onmessage = async (e) => {
+  const m = e.data;
+  if (m.type === 'load') return load();
+  if (m.type === 'scan') {
+    if (!carEmb) return post({ type: 'fail', id: m.id, message: 'not ready' });
+    try {
+      await scan(m);
+    } catch (err) {
+      post({ type: 'fail', id: m.id, message: String(err?.message || err) });
+    }
+  }
+};
