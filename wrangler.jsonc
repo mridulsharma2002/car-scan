@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "car-scan",
+  "compatibility_date": "2026-11-01",
+  // Custom domain is off until the DNS name is decided. To turn it on, uncomment
+  // the line below (and change the hostname if needed), then `npm run deploy`.
+  // "routes": [{ "pattern": "carscan.mridulmerges.ca", "custom_domain": true }],
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application"
+  }
+}
