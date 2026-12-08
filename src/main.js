@@ -262,6 +262,7 @@ function onCar(m) {
   if (m.index === sel) showCard();
 }
 function onDone(m) {
+  if (m.steps) console.info('[car-scan] ' + (m.ms / 1000).toFixed(1) + ' s: ' + m.steps.join(' · '));
   scanning = false;
   busy(false);
   if (m.count) setStat(`${m.count} vehicle${m.count === 1 ? '' : 's'} · ${(m.ms / 1000).toFixed(1)} s · ${segName} + CLIP`);

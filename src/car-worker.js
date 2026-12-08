@@ -40,6 +40,10 @@ const progress = (p) => {
   if (p.status === 'progress' && p.total) post({ type: 'progress', file: `${p.name}/${p.file}`, loaded: p.loaded, total: p.total });
 };
 
+// Step timings for the console ("under the hood"), so slow steps are easy to spot.
+const T = [];
+const tick = (label, t) => T.push(label + ' ' + Math.round(performance.now() - t) + 'ms');
+
 // ---------- model manager ----------
 const Q8 = { device: 'wasm', dtype: 'q8', progress_callback: progress };
 const LOADERS = {
@@ -232,11 +236,14 @@ function iouBox(a, b) {
 
 async function segmentDetr(image) {
   const { width: w, height: h } = image;
+  let t = performance.now();
   const det = await use('det');
+  tick('load detector', t); t = performance.now();
   // One pass at a low bar; use the confident (>= 0.5) boxes, and only if there are none,
   // fall back to the shakier ones (0.3-0.5): unusual angles, renders, dark photos.
   const all = (await det(image, { threshold: 0.3, percentage: false })).filter((d) => VEHICLES.has(d.label));
   await done('det');
+  tick('detect', t);
   const sure = all.filter((d) => d.score >= 0.5);
   const raw = sure.length ? sure : all;
   // DETR often reports one vehicle as both "car" and "truck": keep the most confident box.
@@ -271,7 +278,9 @@ async function segmentDetr(image) {
 
 async function traceOutlines(image, boxes, boxMask) {
   const { width: w, height: h } = image;
+  let t = performance.now();
   const sam = await use('sam'), samProc = await use('samProc');
+  tick('load outliner', t); t = performance.now();
 
   // One SAM pass for the whole photo. This ONNX build of SlimSAM ignores box prompts, so each car
   // is described by 5 points in a cross over the middle of its box. (A single centre point made
@@ -286,6 +295,7 @@ async function traceOutlines(image, boxes, boxMask) {
     input_labels: [boxes.map(() => [1, 1, 1, 1, 1])],
   });
   const emb = await sam.get_image_embeddings(inputs);
+  tick('outline encode', t); t = performance.now();
   const out = await sam({ ...emb, input_points: inputs.input_points, input_labels: inputs.input_labels });
   // SAM offers 3 outlines per car. Keep only the one it rates best *before* scaling up to photo
   // size: scaling all of them made several full-size float masks per car, too much for a phone.
@@ -315,6 +325,7 @@ async function traceOutlines(image, boxes, boxMask) {
   emb.image_embeddings?.dispose?.();
   emb.image_positional_embeddings?.dispose?.();
   await done('sam');
+  tick('outline masks', t);
   return found;
 }
 
@@ -398,10 +409,13 @@ async function segmentYolo(image) {
 // ---------- step 2: CLIP ----------
 async function identifyAll(image, found) {
   const { width: w, height: h } = image;
+  let t = performance.now();
   const processor = await use('clipProc');
   const vision = await use('vision');
+  tick('load CLIP', t);
   const out = [];
   for (const f of found) {
+    t = performance.now();
     const box = f.box;
     const padX = (box[2] - box[0]) * 0.06, padY = (box[3] - box[1]) * 0.06;
     const crop = await image.clone().crop([
@@ -434,6 +448,7 @@ async function identifyAll(image, found) {
     const edges = (box[0] <= 2) + (box[1] <= 2) + (box[2] >= w - 3) + (box[3] >= h - 3);
     const cut = edges >= 2 && (box[2] - box[0]) * (box[3] - box[1]) > w * h * 0.25;
 
+    tick('identify car', t);
     out.push({ guesses, makes, years: eras[ei], yearsP: ep[ei], cond: softmaxSim(img, condEmb), body: softmaxSim(img, bodyEmb), unreal, cut: cut && !f.whole, whole: !!f.whole });
   }
   await done('vision');
@@ -474,6 +489,7 @@ async function wholePhoto(image) {
 async function scan(m) {
   const t0 = performance.now();
   const image = new RawImage(m.rgba, m.w, m.h, 4).rgb();
+  T.length = 0;
   const res = seg.kind === 'yolo' ? await segmentYolo(image) : await segmentDetr(image);
   // Ignore specks (cars far down the street), biggest first.
   let found = res.found.filter((f) => f.area > m.w * m.h * 0.012);
@@ -489,7 +505,7 @@ async function scan(m) {
     const results = await identifyAll(image, found);
     results.forEach((r, i) => post({ type: 'car', id: m.id, index: i, ...r }));
   }
-  post({ type: 'done', id: m.id, ms: performance.now() - t0, segMs: tSeg, count: found.length });
+  post({ type: 'done', id: m.id, ms: performance.now() - t0, segMs: tSeg, count: found.length, steps: T.slice() });
 }
 
 self.onmessage = async (e) => {
