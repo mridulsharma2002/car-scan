@@ -13,7 +13,18 @@ import { DEMOS } from './demos.js';
 const $ = (id) => document.getElementById(id);
 const app = $('app'), video = $('vid'), frame = $('frame');
 const shot = $('shot'), fx = $('fx'), blur = $('blur'), card = $('card');
-const MAX_SIDE = 960; // photos are shrunk to this before the AI sees them
+// Phones get less: iPhone Safari kills a tab that uses too much memory.
+const PHONE = /iPhone|iPad|iPod|Android/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+// Crash guard: a flag is set while the AI loads or scans and cleared when it finishes.
+// If the page is opened again with the flag still set, the last run was killed, so go lighter.
+const store = {
+  get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } },
+};
+const LITE = store.get('cs-busy') === '1';
+const MAX_SIDE = LITE ? 512 : PHONE ? 720 : 960; // photos are shrunk to this before the AI sees them
+const MAX_CARS = LITE ? 3 : PHONE ? 5 : 8;
+const busy = (on) => store.set('cs-busy', on ? '1' : '0');
 const PINK = '#ff4f8b', TEAL = '#38c6c0';
 const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
 const pct = (p) => Math.round(p * 100) + '%';
@@ -55,9 +66,10 @@ function startWorker() {
       console.warn(m.text);
     } else if (m.type === 'ready') {
       ready = true;
-      segName = m.segmenter === 'yolo' ? 'YOLO' : 'DETR + SAM';
+      busy(false);
+      segName = m.segmenter === 'yolo' ? 'YOLO' : m.lite ? 'DETR' : 'DETR + SAM';
       $('load').hidden = true;
-      setStat(`ready · ${segName} + CLIP on your device`);
+      setStat(LITE ? 'light mode: the last run ran out of memory' : `ready · ${segName} + CLIP on your device`);
       syncButtons();
       if (waiting) { waiting = false; runScan(); }
     } else if (m.type === 'error') {
@@ -69,7 +81,8 @@ function startWorker() {
       else if (m.type === 'fail') onFail(m);
     }
   };
-  worker.postMessage({ type: 'load' });
+  busy(true);
+  worker.postMessage({ type: 'load', lite: LITE, maxCars: MAX_CARS });
 }
 
 // ---------- camera ----------
@@ -186,6 +199,7 @@ function runScan() {
   t0 = performance.now();
   setStat('looking for vehicles…');
   syncButtons();
+  busy(true);
   worker.postMessage({ type: 'scan', id: scanId, rgba, w, h }, [rgba.buffer]);
 }
 
@@ -213,11 +227,13 @@ function onCar(m) {
 }
 function onDone(m) {
   scanning = false;
+  busy(false);
   if (m.count) setStat(`${m.count} vehicle${m.count === 1 ? '' : 's'} · ${(m.ms / 1000).toFixed(1)} s · ${segName} + CLIP`);
   syncButtons();
 }
 function onFail(m) {
   scanning = false;
+  busy(false);
   setStat('scan failed: ' + m.message);
   if (!cars.length) { cars = []; showCard('Scan failed', 'Something went wrong while scanning. Try another photo.'); }
   syncButtons();
@@ -226,56 +242,50 @@ function onFail(m) {
 // ---------- the mask overlay ----------
 // From the AI's yes/no mask we build three small pictures per car, once:
 // a tinted fill, a thin outline, and the plain mask (used to clip the moving scan line).
+// Each car's tint and outline are kept as small canvases the size of its box, not the whole
+// photo: full-size ones (6 per car) added up to well over 100 MB with several cars on a phone.
 function layers(mask, box, w, h) {
-  const mk = () => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c; };
+  const T = w > 700 ? 2 : 1; // rim thickness, so it survives being scaled to the screen
+  const ox = Math.max(0, box[0] - T), oy = Math.max(0, box[1] - T);
+  const bw = Math.min(w - 1, box[2] + T) - ox + 1, bh = Math.min(h - 1, box[3] + T) - oy + 1;
+  const mk = () => { const c = document.createElement('canvas'); c.width = bw; c.height = bh; return c; };
   const alpha = mk(), edge = mk();
-  const a = new ImageData(w, h), e = new ImageData(w, h);
+  const a = new ImageData(bw, bh), e = new ImageData(bw, bh);
   const on = (x, y) => x >= 0 && y >= 0 && x < w && y < h && mask[y * w + x] > 0;
-  const rim = new Uint8Array(w * h);
+  const rim = new Uint8Array(bw * bh);
   for (let y = box[1]; y <= box[3]; y++) {
     for (let x = box[0]; x <= box[2]; x++) {
       if (!mask[y * w + x]) continue;
-      const i = (y * w + x) * 4;
+      const j = (y - oy) * bw + (x - ox), i = j * 4;
       a.data[i] = a.data[i + 1] = a.data[i + 2] = a.data[i + 3] = 255;
-      if (!on(x - 1, y) || !on(x + 1, y) || !on(x, y - 1) || !on(x, y + 1)) rim[y * w + x] = 1;
+      if (!on(x - 1, y) || !on(x + 1, y) || !on(x, y - 1) || !on(x, y + 1)) rim[j] = 1;
     }
   }
-  // Thicken the one-pixel rim a little so it survives being scaled to the screen.
-  const T = w > 700 ? 2 : 1;
-  for (let y = Math.max(0, box[1] - T); y <= Math.min(h - 1, box[3] + T); y++) {
-    for (let x = Math.max(0, box[0] - T); x <= Math.min(w - 1, box[2] + T); x++) {
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
       let hit = false;
       for (let dy = -T; dy <= T && !hit; dy++) {
         for (let dx = -T; dx <= T; dx++) {
           const xx = x + dx, yy = y + dy;
-          if (xx >= 0 && yy >= 0 && xx < w && yy < h && rim[yy * w + xx]) { hit = true; break; }
+          if (xx >= 0 && yy >= 0 && xx < bw && yy < bh && rim[yy * bw + xx]) { hit = true; break; }
         }
       }
-      if (hit) { const i = (y * w + x) * 4; e.data[i] = e.data[i + 1] = e.data[i + 2] = e.data[i + 3] = 255; }
+      if (hit) { const i = (y * bw + x) * 4; e.data[i] = e.data[i + 1] = e.data[i + 2] = e.data[i + 3] = 255; }
     }
   }
   alpha.getContext('2d').putImageData(a, 0, 0);
   edge.getContext('2d').putImageData(e, 0, 0);
-  const tint = (color) => {
+  const paint = (color, shape) => {
     const c = mk(), g = c.getContext('2d');
     g.fillStyle = color;
-    g.fillRect(0, 0, w, h);
+    g.fillRect(0, 0, bw, bh);
     g.globalCompositeOperation = 'destination-in';
-    g.drawImage(alpha, 0, 0);
+    g.drawImage(shape, 0, 0);
     return c;
   };
-  const stroke = (color) => {
-    const c = mk(), g = c.getContext('2d');
-    g.fillStyle = color;
-    g.fillRect(0, 0, w, h);
-    g.globalCompositeOperation = 'destination-in';
-    g.drawImage(edge, 0, 0);
-    return c;
-  };
-  return { alpha, edge, fillSel: tint(PINK), fillDim: tint(TEAL), edgeSel: stroke(PINK), edgeDim: stroke(TEAL) };
+  return { ox, oy, alpha, fillSel: paint(PINK, alpha), fillDim: paint(TEAL, alpha), edgeSel: paint(PINK, edge), edgeDim: paint(TEAL, edge) };
 }
 
-const tmp = document.createElement('canvas');
 function drawFx(t) {
   requestAnimationFrame(drawFx);
   if (frame.hidden || !shotSize) return;
@@ -287,26 +297,27 @@ function drawFx(t) {
     g.globalCompositeOperation = 'source-over';
     g.shadowBlur = 0;
     g.globalAlpha = on ? 0.26 : 0.16;
-    g.drawImage(on ? c.fillSel : c.fillDim, 0, 0);
+    g.drawImage(on ? c.fillSel : c.fillDim, c.ox, c.oy);
     if (!c.result && scanning && !calm) {
       // A bright line sweeping down the car while CLIP is thinking.
-      if (tmp.width !== w || tmp.height !== h) { tmp.width = w; tmp.height = h; }
+      const aw = c.alpha.width, ah = c.alpha.height;
+      if (tmp.width !== aw || tmp.height !== ah) { tmp.width = aw; tmp.height = ah; }
       const q = tmp.getContext('2d');
-      const bh = c.box[3] - c.box[1], band = Math.max(14, bh * 0.16);
-      const y = c.box[1] - band + ((t / 1100) % 1) * (bh + band);
+      const band = Math.max(14, ah * 0.16), thick = Math.max(2, band * 0.12);
+      const y = -band + ((t / 1100) % 1) * (ah + band);
       q.globalCompositeOperation = 'source-over';
-      q.clearRect(0, 0, w, h);
+      q.clearRect(0, 0, aw, ah);
       q.fillStyle = 'rgba(255,255,255,.9)';
-      q.fillRect(c.box[0], y + band - Math.max(2, band * 0.12), c.box[2] - c.box[0] + 1, Math.max(2, band * 0.12));
+      q.fillRect(0, y + band - thick, aw, thick);
       q.globalCompositeOperation = 'destination-in';
       q.drawImage(c.alpha, 0, 0);
       g.globalAlpha = 1;
       g.globalCompositeOperation = 'lighter';
-      g.drawImage(tmp, 0, 0);
+      g.drawImage(tmp, c.ox, c.oy);
       g.globalCompositeOperation = 'source-over';
     }
     g.globalAlpha = on ? 1 : 0.8;
-    g.drawImage(on ? c.edgeSel : c.edgeDim, 0, 0);
+    g.drawImage(on ? c.edgeSel : c.edgeDim, c.ox, c.oy);
   });
   g.globalAlpha = 1;
   g.shadowBlur = 0;
