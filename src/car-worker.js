@@ -13,7 +13,7 @@ import {
   env, pipeline, AutoModel, AutoTokenizer, AutoProcessor, SamModel,
   CLIPTextModelWithProjection, CLIPVisionModelWithProjection, RawImage, Tensor,
 } from '@huggingface/transformers';
-import { CARS, CONDITIONS, BODIES, REALITY, GATE, carPrompts, bodyPrompt, erasFor, eraPrompt } from './catalog.js';
+import { CARS, CONDITIONS, BODIES, REALITY, GATE, erasFor, textTargets } from './catalog.js';
 
 const DET_MODEL = 'Xenova/detr-resnet-50'; // Apache-2.0, ~45 MB quantized
 const SAM_MODEL = 'Xenova/slimsam-77-uniform'; // Apache-2.0, ~10 MB quantized
@@ -100,7 +100,7 @@ async function loadYolo(cfg) {
   }
 }
 
-async function embedText(tokenizer, textModel, texts) {
+async function embedText(tokenizer, textModel, texts, onBatch) {
   const out = [];
   for (let i = 0; i < texts.length; i += 16) {
     const inputs = tokenizer(texts.slice(i, i + 16), { padding: true, truncation: true });
@@ -108,37 +108,47 @@ async function embedText(tokenizer, textModel, texts) {
     const d = text_embeds.dims[1];
     for (let r = 0; r < text_embeds.dims[0]; r++) out.push(unit(text_embeds.data.slice(r * d, (r + 1) * d)));
     text_embeds.dispose?.();
+    onBatch?.(Math.min(i + 16, texts.length), texts.length);
   }
   return out;
 }
 
-// The sentences CLIP compares photos against never change, so their embeddings are worked out
-// once, saved in the browser's cache, and the ~60 MB text half of CLIP is never loaded again.
+// The sentences CLIP compares photos against never change, so their vectors are worked out
+// ahead of time. In order of preference:
+//   1. /clip-text.bin, computed at build time by scripts/embed-text.mjs (instant, no 67 MB model)
+//   2. the browser cache, from an earlier visit
+//   3. work them out here (slow on a phone, a minute or more), then cache them
+const D = 512;
 const EMB_KEY = '/car-scan-text-embeddings-v3-' + CARS.length;
 async function textEmbeddings() {
-  // Each target is a list of sentences averaged into one vector.
-  const targets = [
-    ...CARS.map(carPrompts),
-    ...CONDITIONS.map((c) => [c.prompt]),
-    ...CARS.flatMap((c) => erasFor(c).map((e) => [eraPrompt(c, e)])),
-    ...BODIES.map((b) => [bodyPrompt(b)]),
-    ...REALITY.map((r) => [r.prompt]),
-    ...GATE.map((g) => [g.prompt]),
-  ];
-  const D = 512;
+  const targets = textTargets();
+  const want = targets.length * D;
   let flat = null;
   try {
-    const hit = await (await caches.open('car-scan')).match(EMB_KEY);
-    if (hit) flat = new Float32Array(await hit.arrayBuffer());
-  } catch { /* no Cache Storage (private mode): just recompute */ }
-  if (!flat || flat.length !== targets.length * D) {
+    const r = await fetch('/clip-text.bin');
+    if (r.ok && /octet-stream|binary/.test(r.headers.get('content-type') || 'application/octet-stream')) {
+      const f = new Float32Array(await r.arrayBuffer());
+      if (f.length === want) flat = f;
+    }
+  } catch { /* not there (local dev without the build step) */ }
+  if (!flat) {
+    try {
+      const hit = await (await caches.open('car-scan')).match(EMB_KEY);
+      if (hit) {
+        const f = new Float32Array(await hit.arrayBuffer());
+        if (f.length === want) flat = f;
+      }
+    } catch { /* no Cache Storage (private mode) */ }
+  }
+  if (!flat) {
     post({ type: 'stage', text: `Teaching it ${CARS.length} cars (first time only)…` });
     const tokenizer = await AutoTokenizer.from_pretrained(CLIP_MODEL, { progress_callback: progress });
     const textModel = await CLIPTextModelWithProjection.from_pretrained(CLIP_MODEL, Q8);
     const sentences = targets.flat();
-    const embs = await embedText(tokenizer, textModel, sentences);
+    const embs = await embedText(tokenizer, textModel, sentences, (done, all) =>
+      post({ type: 'stage', text: `Teaching it ${CARS.length} cars (first time only)… ${Math.round((done / all) * 100)}%` }));
     try { await textModel.dispose?.(); } catch { /* fine */ }
-    flat = new Float32Array(targets.length * D);
+    flat = new Float32Array(want);
     let k = 0;
     targets.forEach((t, i) => {
       const avg = new Float32Array(D);

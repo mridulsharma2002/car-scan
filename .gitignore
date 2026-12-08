@@ -3,3 +3,4 @@ dist
 .wrangler
 # A YOLO-seg model exported by the notebook goes here. It is not committed (see README).
 public/models
+public/clip-text.bin

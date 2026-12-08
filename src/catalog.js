@@ -1,7 +1,7 @@
 // The list of cars the scanner knows, the sentences CLIP compares a photo against,
 // and the price maths. Shared by the page and the AI worker.
 // Prices come from src/data/cars.json: hand-typed approximate MSRPs. Not Kelley Blue Book.
-import table from './data/cars.json';
+import table from './data/cars.json' with { type: 'json' };
 
 export const CARS = table.cars;
 export const CURRENCY = table.currency;
@@ -145,4 +145,18 @@ export function estimateMany(indices, years, grade) {
   const q = (f) => mids[Math.min(mids.length - 1, Math.floor(f * mids.length))];
   const low = q(0.2).low, high = q(0.8).high;
   return { low, high, mid: round(Math.sqrt(low * high)) };
+}
+
+// Every sentence group CLIP compares a photo against, in a fixed order. Each group is averaged
+// into one vector. Shared by the app and scripts/embed-text.mjs (which precomputes them at build
+// time so phones never have to download or run the text half of CLIP).
+export function textTargets() {
+  return [
+    ...CARS.map(carPrompts),
+    ...CONDITIONS.map((c) => [c.prompt]),
+    ...CARS.flatMap((c) => erasFor(c).map((e) => [eraPrompt(c, e)])),
+    ...BODIES.map((b) => [bodyPrompt(b)]),
+    ...REALITY.map((r) => [r.prompt]),
+    ...GATE.map((g) => [g.prompt]),
+  ];
 }
