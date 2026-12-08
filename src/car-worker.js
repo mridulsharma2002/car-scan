@@ -24,6 +24,9 @@ const VEHICLES = new Set(['car', 'truck']); // COCO calls pickups "truck"
 const MAX_CARS = 8;
 
 env.allowLocalModels = false;
+// On the deployed site, models come through our own /hf/ pass-through (see worker/index.js),
+// because Hugging Face blocks browser downloads from *.workers.dev. Local dev goes direct.
+if (!/^(localhost|127\.0\.0\.1)$/.test(self.location.hostname)) env.remoteHost = self.location.origin + '/hf/';
 
 let seg = null; // { kind: 'detr' | 'yolo', ... }
 let tokenizer, textModel, processor, visionModel;
