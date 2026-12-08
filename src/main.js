@@ -82,7 +82,7 @@ function startWorker() {
     }
   };
   busy(true);
-  worker.postMessage({ type: 'load', lite: LITE, lowMem: PHONE, maxCars: MAX_CARS });
+  worker.postMessage({ type: 'load', lite: LITE, lowMem: PHONE || /[?&]lowmem\b/.test(location.search), maxCars: MAX_CARS });
 }
 
 // If the AI runs out of memory mid-scan, restart it in light mode and try the same photo again,
