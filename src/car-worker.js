@@ -6,9 +6,9 @@
 // Models are fetched the first time and cached by the browser. Everything runs on
 // WebAssembly (CPU): slower than a GPU, but it behaves the same everywhere.
 //
-// Memory: a phone browser kills a tab that uses too much. So on phones ("low memory" mode)
-// only ONE model is ever alive at a time: load it from the browser cache, use it, free it.
-// Slower per scan, but it is the difference between working and crashing.
+// Memory: only ONE model is ever alive at a time: load it from the browser cache, use it, free
+// it. A phone browser kills a tab that uses too much, and even on a laptop, keeping them all
+// loaded made scans ~4x slower (33 s vs 7.4 s measured) from memory pressure.
 import {
   env, pipeline, AutoModel, AutoTokenizer, AutoProcessor, SamModel,
   CLIPTextModelWithProjection, CLIPVisionModelWithProjection, RawImage, Tensor,
@@ -24,7 +24,8 @@ const LOCAL_SEG = 'car-seg';
 const VEHICLES = new Set(['car', 'truck']); // COCO calls pickups "truck"
 let maxCars = 8; // the page lowers this on phones
 let lite = false; // after a crash: skip the outline tracer and use plain boxes
-let lowMem = false; // phones: one model in memory at a time
+let lowMem = true; // one model in memory at a time (see top of file)
+let phone = false; // phones also get a smaller detector input
 
 env.allowLocalModels = false;
 // On the deployed site, models come through our own /hf/ pass-through (see worker/index.js),
@@ -52,7 +53,7 @@ const LOADERS = {
     // DETR's default is to enlarge every photo to ~1333x800 before looking. Cars are big
     // objects, so 800x480 finds the same ones: measured 1.1 s instead of 18 s on a laptop,
     // same cars at the same confidence. Phones go a little smaller still. Less memory too.
-    det.processor.image_processor.size = lowMem ? { shortest_edge: 400, longest_edge: 666 } : { shortest_edge: 480, longest_edge: 800 };
+    det.processor.image_processor.size = phone ? { shortest_edge: 400, longest_edge: 666 } : { shortest_edge: 480, longest_edge: 800 };
     return det;
   },
   sam: () => SamModel.from_pretrained(SAM_MODEL, Q8),
@@ -159,7 +160,8 @@ async function textEmbeddings() {
 async function load(opts = {}) {
   try {
     lite = !!opts.lite;
-    lowMem = !!opts.lowMem || lite;
+    lowMem = opts.lowMem !== false || lite;
+    phone = !!opts.phone;
     if (opts.maxCars) maxCars = opts.maxCars;
     if (lowMem) env.backends.onnx.wasm.numThreads = 1;
     // Text first, then throw that model away, so it never sits in memory next to the others.

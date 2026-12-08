@@ -82,7 +82,9 @@ function startWorker() {
     }
   };
   busy(true);
-  worker.postMessage({ type: 'load', lite: LITE, lowMem: PHONE || /[?&]lowmem\b/.test(location.search), maxCars: MAX_CARS });
+  // One model in memory at a time, on every device. Measured on a laptop: 7.4 s per scan this way
+  // vs 33 s with all of them loaded together (memory pressure), and it is what keeps phones alive.
+  worker.postMessage({ type: 'load', lite: LITE, lowMem: true, phone: PHONE, maxCars: MAX_CARS });
 }
 
 // If the AI runs out of memory mid-scan, restart it in light mode and try the same photo again,
