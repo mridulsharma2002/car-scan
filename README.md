@@ -1,12 +1,12 @@
 # Car Scan
 
+**Live: https://carscan.mridulmerges.ca**
+
 Point your phone at a car. It lights up, and you get what it is, what shape it's in and what it's worth, like scanning a ride in an open-world game.
 
 Everything runs in your browser. A segmentation model outlines the car, CLIP guesses the make and model and grades the condition, and a small built-in price table turns that into an **estimated value (not Kelley Blue Book)**.
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mridulsharma2002/car-scan/blob/main/notebooks/train_car_scanner.ipynb) ← how you'd train the segmentation model yourself · [training results](docs/training-results.md) (mask mAP@50 0.67 on held-out test images)
-
-> The repo name in that link (`mridulsharma2002/car-scan`) is a placeholder. Confirm it once the GitHub repo exists, here and in the first cell of the notebook.
 
 ## What you can do
 
@@ -75,11 +75,11 @@ Phones need HTTPS for the camera, so test the camera on a deployed copy or throu
 npm run deploy       # vite build + wrangler deploy
 ```
 
-`wrangler.jsonc` deploys to a `car-scan.<your-subdomain>.workers.dev` address. The custom domain line (`carscan.mridulmerges.ca`) is commented out there; uncomment it when the name is decided.
+Pushes to `main` deploy automatically through Cloudflare Workers Builds to **carscan.mridulmerges.ca**. A small Worker (`worker/index.js`) serves the site and passes the model downloads through `/hf/`, because Hugging Face blocks browser downloads from some hosts (it refused `*.workers.dev`).
 
 ## Privacy
 
-Photos and camera frames never leave your device. The only downloads are the model files (from Hugging Face) and the ONNX runtime (from jsDelivr). Nothing is uploaded and nothing is saved.
+Photos and camera frames never leave your device. The only downloads are the model files (from Hugging Face, passed through this site's own `/hf/` path) and the ONNX runtime (from jsDelivr). Nothing is uploaded and nothing is saved.
 
 ## Credits
 
