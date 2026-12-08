@@ -1,0 +1,32 @@
+{
+  "minutes": 30.6,
+  "box_map50": 0.666,
+  "box_map50_95": 0.527,
+  "mask_map50": 0.668,
+  "mask_map50_95": 0.481,
+  "per_class_mask_map50_95": {
+    "back_bumper": 0.717,
+    "back_door": 0.713,
+    "back_glass": 0.727,
+    "back_left_door": 0.443,
+    "back_left_light": 0.227,
+    "back_light": 0.485,
+    "back_right_door": 0.328,
+    "back_right_light": 0.258,
+    "front_bumper": 0.814,
+    "front_door": 0.76,
+    "front_glass": 0.846,
+    "front_left_door": 0.325,
+    "front_left_light": 0.381,
+    "front_light": 0.544,
+    "front_right_door": 0.428,
+    "front_right_light": 0.257,
+    "hood": 0.793,
+    "left_mirror": 0.246,
+    "object": 0.0,
+    "right_mirror": 0.249,
+    "tailgate": 0.739,
+    "trunk": 0.479,
+    "wheel": 0.294
+  }
+}

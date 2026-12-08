@@ -4,7 +4,7 @@ Point your phone at a car. It lights up, and you get what it is, what shape it's
 
 Everything runs in your browser. A segmentation model outlines the car, CLIP guesses the make and model and grades the condition, and a small built-in price table turns that into an **estimated value (not Kelley Blue Book)**.
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mridulsharma2002/car-scan/blob/main/notebooks/train_car_scanner.ipynb) ← how you'd train the segmentation model yourself
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/mridulsharma2002/car-scan/blob/main/notebooks/train_car_scanner.ipynb) ← how you'd train the segmentation model yourself · [training results](docs/training-results.md) (mask mAP@50 0.67 on held-out test images)
 
 > The repo name in that link (`mridulsharma2002/car-scan`) is a placeholder. Confirm it once the GitHub repo exists, here and in the first cell of the notebook.
 
