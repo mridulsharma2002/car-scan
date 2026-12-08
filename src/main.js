@@ -418,7 +418,7 @@ function showCard(title, text) {
     const d = describe(r);
     const ci = r.cond.indexOf(Math.max(...r.cond));
     const cond = CONDITIONS[ci], grade = GRADES[cond.grade];
-    const cut = r.cut ? ' · part of it is out of frame' : '';
+    const cut = r.cut ? ' · part of it is out of frame' : r.whole ? ' · read from the whole photo' : '';
     card.classList.toggle('warn', d.tier !== 'exact');
     if (d.tier === 'unreal') {
       // A cartoon, toy, drawing or game render: play along, but no price.

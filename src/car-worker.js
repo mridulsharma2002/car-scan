@@ -13,7 +13,7 @@ import {
   env, pipeline, AutoModel, AutoTokenizer, AutoProcessor, SamModel,
   CLIPTextModelWithProjection, CLIPVisionModelWithProjection, RawImage, Tensor,
 } from '@huggingface/transformers';
-import { CARS, CONDITIONS, BODIES, REALITY, carPrompts, bodyPrompt, erasFor, eraPrompt } from './catalog.js';
+import { CARS, CONDITIONS, BODIES, REALITY, GATE, carPrompts, bodyPrompt, erasFor, eraPrompt } from './catalog.js';
 
 const DET_MODEL = 'Xenova/detr-resnet-50'; // Apache-2.0, ~45 MB quantized
 const SAM_MODEL = 'Xenova/slimsam-77-uniform'; // Apache-2.0, ~10 MB quantized
@@ -32,7 +32,7 @@ env.allowLocalModels = false;
 if (!/^(localhost|127\.0\.0\.1)$/.test(self.location.hostname)) env.remoteHost = self.location.origin + '/hf/';
 
 let seg = null; // { kind: 'detr' | 'yolo', ... }
-let carEmb = null, condEmb = null, bodyEmb = null, realEmb = null;
+let carEmb = null, condEmb = null, bodyEmb = null, realEmb = null, gateEmb = null;
 const eraEmb = new Map();
 
 const post = (m, t) => self.postMessage(m, t || []);
@@ -102,7 +102,7 @@ async function embedText(tokenizer, textModel, texts) {
 
 // The sentences CLIP compares photos against never change, so their embeddings are worked out
 // once, saved in the browser's cache, and the ~60 MB text half of CLIP is never loaded again.
-const EMB_KEY = '/car-scan-text-embeddings-v2-' + CARS.length;
+const EMB_KEY = '/car-scan-text-embeddings-v3-' + CARS.length;
 async function textEmbeddings() {
   // Each target is a list of sentences averaged into one vector.
   const targets = [
@@ -111,6 +111,7 @@ async function textEmbeddings() {
     ...CARS.flatMap((c) => erasFor(c).map((e) => [eraPrompt(c, e)])),
     ...BODIES.map((b) => [bodyPrompt(b)]),
     ...REALITY.map((r) => [r.prompt]),
+    ...GATE.map((g) => [g.prompt]),
   ];
   const D = 512;
   let flat = null;
@@ -141,6 +142,7 @@ async function textEmbeddings() {
   CARS.forEach((c, i) => eraEmb.set(i, erasFor(c).map(() => row(k++))));
   bodyEmb = BODIES.map(() => row(k++));
   realEmb = REALITY.map(() => row(k++));
+  gateEmb = GATE.map(() => row(k++));
 }
 
 async function load(opts = {}) {
@@ -224,12 +226,16 @@ function iouBox(a, b) {
 async function segmentDetr(image) {
   const { width: w, height: h } = image;
   const det = await use('det');
-  const raw = await det(image, { threshold: 0.5, percentage: false });
+  // One pass at a low bar; use the confident (>= 0.5) boxes, and only if there are none,
+  // fall back to the shakier ones (0.3-0.5): unusual angles, renders, dark photos.
+  const all = (await det(image, { threshold: 0.3, percentage: false })).filter((d) => VEHICLES.has(d.label));
   await done('det');
+  const sure = all.filter((d) => d.score >= 0.5);
+  const raw = sure.length ? sure : all;
   // DETR often reports one vehicle as both "car" and "truck": keep the most confident box.
   const boxes = [];
   let tiny = 0; // vehicles found but too small (far away) to say anything useful about
-  for (const d of raw.filter((d) => VEHICLES.has(d.label)).sort((a, b) => b.score - a.score)) {
+  for (const d of raw.sort((a, b) => b.score - a.score)) {
     const b = [
       Math.max(0, Math.round(d.box.xmin)), Math.max(0, Math.round(d.box.ymin)),
       Math.min(w - 1, Math.round(d.box.xmax)), Math.min(h - 1, Math.round(d.box.ymax)),
@@ -421,10 +427,40 @@ async function identifyAll(image, found) {
     const edges = (box[0] <= 2) + (box[1] <= 2) + (box[2] >= w - 3) + (box[3] >= h - 3);
     const cut = edges >= 2 && (box[2] - box[0]) * (box[3] - box[1]) > w * h * 0.25;
 
-    out.push({ guesses, makes, years: eras[ei], yearsP: ep[ei], cond: softmaxSim(img, condEmb), body: softmaxSim(img, bodyEmb), unreal, cut });
+    out.push({ guesses, makes, years: eras[ei], yearsP: ep[ei], cond: softmaxSim(img, condEmb), body: softmaxSim(img, bodyEmb), unreal, cut: cut && !f.whole, whole: !!f.whole });
   }
   await done('vision');
   return out;
+}
+
+// Nothing detected: ask CLIP whether the picture as a whole shows a car. If it does, treat the
+// middle of the photo as the car, let SAM trace the main object there, and scan that.
+async function wholePhoto(image) {
+  const { width: w, height: h } = image;
+  const processor = await use('clipProc');
+  const vision = await use('vision');
+  const { image_embeds } = await vision(await processor(image));
+  const img = unit(image_embeds.data);
+  image_embeds.dispose?.();
+  await done('vision');
+  const gp = softmaxSim(img, gateEmb);
+  const pCar = gp.reduce((a, v, i) => a + (GATE[i].car ? v : 0), 0);
+  if (pCar < 0.6) return [];
+  const b = [Math.round(w * 0.05), Math.round(h * 0.05), Math.round(w * 0.95), Math.round(h * 0.95)];
+  const k = { b, label: 'car', score: pCar };
+  const boxMask = (q) => {
+    const mask = new Uint8Array(w * h);
+    for (let y = q.b[1]; y <= q.b[3]; y++) mask.fill(255, y * w + q.b[0], y * w + q.b[2] + 1);
+    return { label: q.label, score: q.score, mask, ...boxOf(mask, w, h), whole: true };
+  };
+  if (lite) return [boxMask(k)];
+  try {
+    const [f] = await traceOutlines(image, [k], boxMask);
+    return [{ ...f, whole: true }];
+  } catch {
+    await done('sam');
+    return [boxMask(k)];
+  }
 }
 
 // ---------- one photo ----------
@@ -435,6 +471,7 @@ async function scan(m) {
   // Ignore specks (cars far down the street), biggest first.
   let found = res.found.filter((f) => f.area > m.w * m.h * 0.012);
   const tiny = res.tiny + res.found.length - found.length;
+  if (!found.length && !tiny && seg.kind === 'detr') found = await wholePhoto(image);
   found = found.sort((a, b) => b.area - a.area).slice(0, maxCars);
   const tSeg = performance.now() - t0;
   post(

@@ -35,6 +35,21 @@ export const BODIES = [
 export const bodyOf = (c) => BODIES.findIndex((b) => b.kinds.includes(c.kind));
 export const bodyPrompt = (b) => `a photo of ${b.prompt}.`;
 
+// "Is there a car in this picture at all?" Used only when the detector finds nothing, so
+// renders, toys and odd angles still get scanned instead of a flat "nothing found".
+export const GATE = [
+  { car: true, prompt: 'a photo of a car.' },
+  { car: true, prompt: 'a picture of a car or truck, any style.' },
+  { car: false, prompt: 'a photo of a person.' },
+  { car: false, prompt: 'a photo of an animal.' },
+  { car: false, prompt: 'a photo of a building or an empty street.' },
+  { car: false, prompt: 'a landscape photo of nature.' },
+  { car: false, prompt: 'a photo of food.' },
+  { car: false, prompt: 'a photo of a room indoors.' },
+  { car: false, prompt: 'a screenshot of text or a document.' },
+  { car: false, prompt: 'a photo of a motorcycle or a bicycle.' },
+];
+
 // Is it a real car at all? Cartoons, toys, drawings and game renders get no price.
 export const REALITY = [
   { key: 'real', says: '', prompt: 'a real photo of a car on the road.' },
