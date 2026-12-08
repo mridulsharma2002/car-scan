@@ -286,6 +286,7 @@ function layers(mask, box, w, h) {
   return { ox, oy, alpha, fillSel: paint(PINK, alpha), fillDim: paint(TEAL, alpha), edgeSel: paint(PINK, edge), edgeDim: paint(TEAL, edge) };
 }
 
+const tmp = document.createElement('canvas'); // scratch canvas for the scan line
 function drawFx(t) {
   requestAnimationFrame(drawFx);
   if (frame.hidden || !shotSize) return;

@@ -207,14 +207,20 @@ async function segmentDetr(image) {
   };
   if (!seg.sam) return boxes.map(boxMask);
 
-  // One SAM pass for the whole photo, prompted with every box plus its centre point.
+  // One SAM pass for the whole photo. This ONNX build of SlimSAM ignores box prompts, so each car
+  // is described by 5 points in a cross over the middle of its box. (A single centre point made
+  // SAM pick out just a door: on a real test it outlined 2% of the car; 5 points got ~70% of the
+  // box, the whole car, at 0.99 confidence.)
+  const cross = (b) => {
+    const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2, bw = b[2] - b[0], bh = b[3] - b[1];
+    return [[cx - bw * 0.25, cy], [cx, cy], [cx + bw * 0.25, cy], [cx, cy - bh * 0.2], [cx, cy + bh * 0.2]];
+  };
   const inputs = await seg.samProc(image, {
-    input_boxes: [boxes.map((k) => k.b)],
-    input_points: [boxes.map((k) => [[(k.b[0] + k.b[2]) / 2, (k.b[1] + k.b[3]) / 2]])],
-    input_labels: [boxes.map(() => [1])],
+    input_points: [boxes.map((k) => cross(k.b))],
+    input_labels: [boxes.map(() => [1, 1, 1, 1, 1])],
   });
   const emb = await seg.sam.get_image_embeddings(inputs);
-  const out = await seg.sam({ ...emb, input_points: inputs.input_points, input_labels: inputs.input_labels, input_boxes: inputs.input_boxes });
+  const out = await seg.sam({ ...emb, input_points: inputs.input_points, input_labels: inputs.input_labels });
   // SAM offers 3 outlines per car. Keep only the one it rates best *before* scaling up to photo
   // size: scaling all of them made several full-size float masks per car, too much for a phone.
   const [, B, K, mh, mw] = out.pred_masks.dims;
