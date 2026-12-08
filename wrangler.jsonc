@@ -3,6 +3,7 @@
   "name": "car-scan",
   "compatibility_date": "2026-11-01",
   "main": "worker/index.js",
+  "workers_dev": true, // keep the car-scan.<account>.workers.dev address as a backup
   "routes": [{ "pattern": "carscan.mridulmerges.ca", "custom_domain": true }],
   "assets": {
     "directory": "./dist",
