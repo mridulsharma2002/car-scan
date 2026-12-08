@@ -55,7 +55,7 @@ function startWorker() {
       console.warn(m.text);
     } else if (m.type === 'ready') {
       ready = true;
-      segName = m.segmenter === 'yolo' ? 'YOLO' : 'DETR';
+      segName = m.segmenter === 'yolo' ? 'YOLO' : 'DETR + SAM';
       $('load').hidden = true;
       setStat(`ready · ${segName} + CLIP on your device`);
       syncButtons();

@@ -19,7 +19,7 @@ Everything runs in your browser. A segmentation model outlines the car, CLIP gue
 ## How it works
 
 1. **Freeze a frame.** The photo is shrunk to at most 960 px and handed to a Web Worker, so the page stays smooth.
-2. **Find the car.** [DETR ResNet-50 panoptic](https://huggingface.co/Xenova/detr-resnet-50-panoptic) (Apache-2.0) labels every pixel. Pixels labelled `car` or `truck` become the mask, which is drawn as the outline over the photo.
+2. **Find the car.** [DETR ResNet-50](https://huggingface.co/Xenova/detr-resnet-50) (Apache-2.0) puts a box round every car and truck. [SlimSAM](https://huggingface.co/Xenova/slimsam-77-uniform) (Apache-2.0) then traces the exact outline inside each box, which is drawn over the photo. The first version used DETR's panoptic mode alone; on a real test photo (a Model S Plaid next to a Corvette ZR1X on an open airfield) it labelled the whole picture as background and found no cars, while the box model found both at 100% confidence.
 3. **Name it.** The car is cropped out and given to [CLIP ViT-B/32](https://huggingface.co/Xenova/clip-vit-base-patch32) (MIT). CLIP turns the picture and a sentence like "a photo of a Honda Civic, a compact car" into lists of numbers and measures how close they are. The closest of 102 cars wins, and the percentage is how far ahead it was.
 4. **Guess the years.** Same trick, with sentences like "a photo of a 2015 Honda Civic" for a few year ranges.
 5. **Grade it.** Same trick again with seven sentences (spotless, clean, dirty, scratched, dented, rusty, wrecked), mapped to Excellent / Good / Fair / Rough / Salvage.
@@ -29,7 +29,7 @@ Models run with [Transformers.js](https://github.com/huggingface/transformers.js
 
 ### Optional: your own YOLO car finder
 
-If `public/models/car-seg/config.json` exists, the app uses that YOLO-seg ONNX model instead of DETR. It is about 12 MB instead of 45 MB and a lot faster. The [notebook](notebooks/train_car_scanner.ipynb) exports one (section 4): unzip `car-seg.zip` into `public/models/` and rebuild. That folder is in `.gitignore` on purpose: Ultralytics YOLO weights are AGPL-3.0, so read that licence before you commit or deploy them.
+If `public/models/car-seg/config.json` exists, the app uses that YOLO-seg ONNX model instead of DETR + SAM. It is about 12 MB instead of about 55 MB and a lot faster. The [notebook](notebooks/train_car_scanner.ipynb) exports one (section 4): unzip `car-seg.zip` into `public/models/` and rebuild. That folder is in `.gitignore` on purpose: Ultralytics YOLO weights are AGPL-3.0, so read that licence before you commit or deploy them.
 
 ## The notebook
 
@@ -84,6 +84,7 @@ Photos and camera frames never leave your device. The only downloads are the mod
 ## Credits
 
 - DETR: Facebook AI Research, ONNX build by Xenova (Apache-2.0)
+- SlimSAM: Zigeng Chen et al., ONNX build by Xenova (Apache-2.0)
 - CLIP: OpenAI, ONNX build by Xenova (MIT)
 - Fonts: Barlow, Barlow Condensed (OFL), IBM Plex Mono (OFL)
 

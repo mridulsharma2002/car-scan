@@ -6,12 +6,16 @@
 // Models are fetched from Hugging Face the first time and cached by the browser.
 // Everything runs on WebAssembly (CPU): slower than a GPU, but it behaves the same everywhere.
 import {
-  env, pipeline, AutoModel, AutoTokenizer, AutoProcessor,
+  env, pipeline, AutoModel, AutoTokenizer, AutoProcessor, SamModel,
   CLIPTextModelWithProjection, CLIPVisionModelWithProjection, RawImage, Tensor,
 } from '@huggingface/transformers';
 import { CARS, CONDITIONS, carPrompt, erasFor, eraPrompt } from './catalog.js';
 
-const SEG_MODEL = 'Xenova/detr-resnet-50-panoptic'; // Apache-2.0, ~45 MB quantized
+// Finding the car is two models: DETR draws a box round every vehicle, then SlimSAM
+// traces the exact outline inside each box. (DETR's panoptic mode was tried first and
+// missed obvious cars on bright, open backgrounds; boxes + SAM is far more reliable.)
+const DET_MODEL = 'Xenova/detr-resnet-50'; // Apache-2.0, ~45 MB quantized
+const SAM_MODEL = 'Xenova/slimsam-77-uniform'; // Apache-2.0, ~10 MB quantized
 const CLIP_MODEL = 'Xenova/clip-vit-base-patch32'; // MIT, ~150 MB quantized (text + vision)
 // Optional: a YOLO-seg ONNX exported by notebooks/train_car_scanner.ipynb.
 // If public/models/car-seg/config.json exists, it replaces DETR (smaller and much faster).
@@ -64,8 +68,12 @@ async function loadSeg() {
     }
   }
   post({ type: 'stage', text: 'Loading the car finder…' });
-  const run = await pipeline('image-segmentation', SEG_MODEL, { device: 'wasm', dtype: 'q8', progress_callback: progress });
-  seg = { kind: 'detr', run };
+  const opts = { device: 'wasm', dtype: 'q8', progress_callback: progress };
+  const det = await pipeline('object-detection', DET_MODEL, opts);
+  post({ type: 'stage', text: 'Loading the outline tracer…' });
+  const sam = await SamModel.from_pretrained(SAM_MODEL, opts);
+  const samProc = await AutoProcessor.from_pretrained(SAM_MODEL, { progress_callback: progress });
+  seg = { kind: 'detr', det, sam, samProc };
 }
 
 async function embedText(texts) {
@@ -134,16 +142,56 @@ function boxOf(mask, w, h) {
   return { box: [x0, y0, x1, y1], area };
 }
 
-// ---------- step 1a: DETR panoptic (the default) ----------
+// ---------- step 1a: DETR boxes + SlimSAM outlines (the default) ----------
+function iouBox(a, b) {
+  const iw = Math.min(a[2], b[2]) - Math.max(a[0], b[0]), ih = Math.min(a[3], b[3]) - Math.max(a[1], b[1]);
+  if (iw <= 0 || ih <= 0) return 0;
+  const inter = iw * ih;
+  return inter / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter);
+}
+
 async function segmentDetr(image) {
-  const parts = await seg.run(image, { threshold: 0.6 });
   const { width: w, height: h } = image;
-  const found = [];
-  for (const p of parts) {
-    if (!VEHICLES.has(p.label)) continue;
-    const mask = new Uint8Array(p.mask.data.buffer.slice(0));
-    found.push({ label: p.label, score: p.score, mask, ...boxOf(mask, w, h) });
+  const raw = await seg.det(image, { threshold: 0.5, percentage: false });
+  // DETR often reports one vehicle as both "car" and "truck": keep the most confident box.
+  const boxes = [];
+  for (const d of raw.filter((d) => VEHICLES.has(d.label)).sort((a, b) => b.score - a.score)) {
+    const b = [d.box.xmin, d.box.ymin, d.box.xmax, d.box.ymax].map(Math.round);
+    if ((b[2] - b[0]) * (b[3] - b[1]) < w * h * 0.012) continue;
+    if (boxes.some((k) => iouBox(k.b, b) > 0.6)) continue;
+    boxes.push({ b, label: d.label, score: d.score });
+    if (boxes.length === MAX_CARS) break;
   }
+  if (!boxes.length) return [];
+
+  // One SAM pass for the whole photo, prompted with every box plus its centre point.
+  const inputs = await seg.samProc(image, {
+    input_boxes: [boxes.map((k) => k.b)],
+    input_points: [boxes.map((k) => [[(k.b[0] + k.b[2]) / 2, (k.b[1] + k.b[3]) / 2]])],
+    input_labels: [boxes.map(() => [1])],
+  });
+  const emb = await seg.sam.get_image_embeddings(inputs);
+  const out = await seg.sam({ ...emb, input_points: inputs.input_points, input_labels: inputs.input_labels, input_boxes: inputs.input_boxes });
+  const masks = (await seg.samProc.post_process_masks(out.pred_masks, inputs.original_sizes, inputs.reshaped_input_sizes))[0];
+  const K = masks.dims[1], n = w * h, iou = out.iou_scores.data;
+
+  const found = [];
+  boxes.forEach((k, i) => {
+    // SAM offers 3 outlines per car; take the one it rates best, kept inside a slightly padded box.
+    let best = 0;
+    for (let j = 1; j < K; j++) if (iou[i * K + j] > iou[i * K + best]) best = j;
+    const px = (k.b[2] - k.b[0]) * 0.03, py = (k.b[3] - k.b[1]) * 0.03;
+    const x0 = Math.max(0, k.b[0] - px), y0 = Math.max(0, k.b[1] - py), x1 = Math.min(w - 1, k.b[2] + px), y1 = Math.min(h - 1, k.b[3] + py);
+    const src = masks.data, off = (i * K + best) * n;
+    const mask = new Uint8Array(n);
+    for (let y = Math.floor(y0); y <= y1; y++) for (let x = Math.floor(x0); x <= x1; x++) if (src[off + y * w + x]) mask[y * w + x] = 255;
+    const bb = boxOf(mask, w, h);
+    // If SAM came back nearly empty, fall back to the box itself so the car still gets locked.
+    if (bb.area < (k.b[2] - k.b[0]) * (k.b[3] - k.b[1]) * 0.2) {
+      for (let y = k.b[1]; y <= k.b[3]; y++) mask.fill(255, y * w + k.b[0], y * w + k.b[2] + 1);
+      found.push({ label: k.label, score: k.score, mask, ...boxOf(mask, w, h) });
+    } else found.push({ label: k.label, score: k.score, mask, ...bb });
+  });
   return found;
 }
 
