@@ -21,7 +21,7 @@ const CLIP_MODEL = 'Xenova/clip-vit-base-patch32'; // MIT, ~150 MB quantized (te
 // If public/models/car-seg/config.json exists, it replaces DETR (smaller and much faster).
 const LOCAL_SEG = 'car-seg';
 const VEHICLES = new Set(['car', 'truck']); // COCO calls pickups "truck"
-const MAX_CARS = 4;
+const MAX_CARS = 8;
 
 env.allowLocalModels = false;
 
