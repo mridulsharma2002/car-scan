@@ -7,7 +7,7 @@ import '@fontsource/barlow-condensed/latin-800.css';
 import '@fontsource/ibm-plex-mono/latin-400.css';
 import '@fontsource/ibm-plex-mono/latin-500.css';
 import './style.css';
-import { CARS, CONDITIONS, GRADES, CURRENCY, carName, estimate, money } from './catalog.js';
+import { CARS, CONDITIONS, GRADES, CURRENCY, carName, estimate, estimateMany, describe, money } from './catalog.js';
 import { DEMOS } from './demos.js';
 
 const $ = (id) => document.getElementById(id);
@@ -21,9 +21,9 @@ const store = {
   get: (k) => { try { return localStorage.getItem(k); } catch { return null; } },
   set: (k, v) => { try { localStorage.setItem(k, v); } catch { /* private mode */ } },
 };
-const LITE = store.get('cs-busy') === '1';
-const MAX_SIDE = LITE ? 512 : PHONE ? 720 : 960; // photos are shrunk to this before the AI sees them
-const MAX_CARS = LITE ? 3 : PHONE ? 5 : 8;
+let LITE = store.get('cs-busy') === '1';
+let MAX_SIDE = LITE ? 512 : PHONE ? 720 : 960; // photos are shrunk to this before the AI sees them
+let MAX_CARS = LITE ? 3 : PHONE ? 5 : 8;
 const busy = (on) => store.set('cs-busy', on ? '1' : '0');
 const PINK = '#ff4f8b', TEAL = '#38c6c0';
 const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -50,7 +50,7 @@ function startWorker() {
     setStat('AI failed to load');
     syncButtons();
   };
-  worker.onerror = (e) => fail(e.message || 'The worker script failed to load.');
+  worker.onerror = (e) => (ready ? recover('The AI stopped unexpectedly.') : fail(e.message || 'The worker script failed to load.'));
   worker.onmessage = (e) => {
     const m = e.data;
     if (m.type === 'progress') {
@@ -82,7 +82,41 @@ function startWorker() {
     }
   };
   busy(true);
-  worker.postMessage({ type: 'load', lite: LITE, maxCars: MAX_CARS });
+  worker.postMessage({ type: 'load', lite: LITE, lowMem: PHONE, maxCars: MAX_CARS });
+}
+
+// If the AI runs out of memory mid-scan, restart it in light mode and try the same photo again,
+// instead of leaving the person with a dead page. Only once: after that, say so plainly.
+let recovered = false;
+function recover(why) {
+  scanning = false;
+  if (recovered || LITE) {
+    busy(false);
+    setStat('scan failed');
+    showCard('Too much for this device', why + ' Try a photo with fewer cars, or close other tabs and reload.');
+    syncButtons();
+    return;
+  }
+  recovered = true;
+  LITE = true;
+  MAX_SIDE = 512;
+  MAX_CARS = 3;
+  worker.terminate();
+  worker = null;
+  ready = false;
+  setStat('ran out of memory · retrying in light mode…');
+  waiting = !!shotSize;
+  if (shotSize) {
+    // Shrink the frozen photo to the light-mode size before retrying.
+    const k = Math.min(1, MAX_SIDE / Math.max(shotSize.w, shotSize.h));
+    if (k < 1) {
+      const c = document.createElement('canvas');
+      c.width = shot.width; c.height = shot.height;
+      c.getContext('2d').drawImage(shot, 0, 0);
+      freeze(c, 0, 0, c.width, c.height);
+    }
+  }
+  startWorker();
 }
 
 // ---------- camera ----------
@@ -152,6 +186,7 @@ async function loadFile(file) {
   }
   if (!src) return setStat('could not read that picture');
   freeze(src, 0, 0, src.width, src.height);
+  src.close?.(); // a full-size phone photo can be ~50 MB decoded: let it go as soon as it is shrunk
 }
 async function loadUrl(url) {
   const blob = await fetch(url).then((r) => r.blob());
@@ -217,7 +252,8 @@ function onMasks(m) {
     c.el = el;
   });
   setStat(cars.length ? `${cars.length} vehicle${cars.length === 1 ? '' : 's'} locked · identifying…` : 'no vehicle found');
-  showCard();
+  if (!cars.length && m.tiny) showCard('Too far away', `Spotted ${m.tiny === 1 ? 'a vehicle' : m.tiny + ' vehicles'}, but too small to read. Get closer so the car fills more of the frame.`);
+  else showCard();
 }
 function onCar(m) {
   const c = cars[m.index];
@@ -232,6 +268,7 @@ function onDone(m) {
   syncButtons();
 }
 function onFail(m) {
+  if (m.memory) return recover('This device ran out of memory.');
   scanning = false;
   busy(false);
   setStat('scan failed: ' + m.message);
@@ -378,25 +415,59 @@ function showCard(title, text) {
     $('vSub').textContent = 'Comparing against ' + CARS.length + ' cars';
   } else {
     const r = c.result;
-    const top = r.guesses[0], car = CARS[top.i];
-    const unsure = top.p < 0.3;
-    card.classList.toggle('warn', unsure);
-    $('cardTag').textContent = unsure ? 'Best guess' : 'Vehicle scanned';
-    $('vName').textContent = carName(car);
-    const [y0, y1] = r.years;
-    $('vSub').textContent = `${y0 === y1 ? y0 : `${y0}–${y1}`} · ${car.kind}`;
-    $('vPct').textContent = 'match ' + pct(top.p);
-    $('vBar').style.width = pct(top.p);
-    const alts = r.guesses.slice(1).filter((g) => g.p >= 0.03).map((g) => `${carName(CARS[g.i])} ${pct(g.p)}`);
-    $('vAlts').textContent = alts.length ? 'Or maybe: ' + alts.join(' · ') : '';
+    const d = describe(r);
     const ci = r.cond.indexOf(Math.max(...r.cond));
     const cond = CONDITIONS[ci], grade = GRADES[cond.grade];
-    $('cGrade').textContent = grade.name;
-    $('cPips').querySelectorAll('i').forEach((p, i) => p.classList.toggle('on', i < 5 - cond.grade));
-    $('cWhy').textContent = `${cond.says} · ${pct(r.cond[ci])}`;
-    const est = estimate(car, r.years, cond.grade);
-    $('range').textContent = `${money(est.low)} – ${money(est.high)} ${CURRENCY}`;
-    countUp(est.mid);
+    const cut = r.cut ? ' · part of it is out of frame' : '';
+    card.classList.toggle('warn', d.tier !== 'exact');
+    if (d.tier === 'unreal') {
+      // A cartoon, toy, drawing or game render: play along, but no price.
+      $('cardTag').textContent = 'Not road legal';
+      $('vName').textContent = c.label === 'truck' ? 'Not a real truck' : 'Not a real car';
+      blank();
+      $('vSub').textContent = `Looks like ${d.says}. No street value for that one.`;
+      $('vAlts').textContent = 'Point it at a real car to get a value.';
+      $('range').textContent = '';
+      $('price').textContent = '$ —';
+    } else {
+      let est, name, sub, matchText, alts = [];
+      if (d.tier === 'exact') {
+        const [y0, y1] = r.years;
+        name = carName(d.car);
+        sub = `${y0 === y1 ? y0 : `${y0}–${y1}`} · ${d.car.kind}`;
+        matchText = 'match ' + pct(d.p);
+        alts = r.guesses.slice(1, 3).filter((g) => g.p >= 0.05).map((g) => `${carName(CARS[g.i])} ${pct(g.p)}`);
+        est = estimate(d.car, r.years, cond.grade);
+      } else if (d.tier === 'make') {
+        name = d.make;
+        sub = 'brand looks clear · exact model unsure';
+        matchText = 'brand ' + pct(d.p);
+        alts = d.pool.slice(0, 3).map((g) => `${carName(CARS[g.i])} ${pct(g.p)}`);
+        est = estimateMany(d.pool.map((g) => g.i), null, cond.grade);
+      } else {
+        name = d.body.label;
+        sub = 'model unsure · priced as a typical ' + d.body.label.toLowerCase();
+        matchText = 'shape ' + pct(d.p);
+        alts = r.guesses.slice(0, 2).filter((g) => g.p >= 0.08).map((g) => `${carName(CARS[g.i])} ${pct(g.p)}`);
+        est = estimateMany(d.pool, null, cond.grade);
+      }
+      $('cardTag').textContent = d.tier === 'exact' ? 'Vehicle scanned' : 'Best guess';
+      $('vName').textContent = name;
+      $('vSub').textContent = sub + cut;
+      $('vPct').textContent = matchText;
+      $('vBar').style.width = pct(d.p);
+      $('vAlts').textContent = alts.length ? (d.tier === 'body' ? 'Closest: ' : 'Or maybe: ') + alts.join(' · ') : '';
+      $('cGrade').textContent = grade.name;
+      $('cPips').querySelectorAll('i').forEach((p, i) => p.classList.toggle('on', i < 5 - cond.grade));
+      $('cWhy').textContent = `${cond.says} · ${pct(r.cond[ci])}`;
+      if (est) {
+        $('range').textContent = `${money(est.low)} – ${money(est.high)} ${CURRENCY}${d.tier === 'exact' ? '' : ' · wide range, model unsure'}`;
+        countUp(est.mid);
+      } else {
+        $('range').textContent = '';
+        $('price').textContent = '$ —';
+      }
+    }
   }
   if (card.hidden) {
     card.hidden = false;

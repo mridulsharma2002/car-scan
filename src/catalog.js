@@ -8,8 +8,42 @@ export const CURRENCY = table.currency;
 export const NOW = new Date().getFullYear();
 
 export const carName = (c) => `${c.make} ${c.model}`;
-// One sentence per car. Adding the body style ("a pickup truck") helps CLIP a lot.
-export const carPrompt = (c) => `a photo of a ${carName(c)}, a ${c.kind}`;
+// Several sentences per car, averaged into one target ("prompt ensembling"). It makes CLIP's
+// zero-shot guesses noticeably steadier than a single sentence. The first one names the body
+// style, which helps a lot; the rest are the templates OpenAI used for car photos.
+export const carPrompts = (c) => [
+  `a photo of a ${carName(c)}, a ${c.kind}.`,
+  `a photo of the ${carName(c)}.`,
+  `a photo of my ${carName(c)}.`,
+  `i love my ${carName(c)}!`,
+  `a photo of my old ${carName(c)}.`,
+];
+
+// Body styles: what we can still say when the exact model is a guess.
+// Every car in the table belongs to exactly one, so each also has a price range.
+export const BODIES = [
+  { key: 'supercar', label: 'Supercar', prompt: 'an exotic supercar', kinds: ['supercar', 'hypercar'] },
+  { key: 'sports', label: 'Sports car', prompt: 'a sports car or coupe', kinds: ['sports car', 'muscle car', 'roadster', 'luxury coupe'] },
+  { key: 'pickup', label: 'Pickup truck', prompt: 'a pickup truck', kinds: ['pickup truck', 'electric pickup truck'] },
+  { key: 'suv', label: 'SUV', prompt: 'an SUV', kinds: ['SUV', 'luxury SUV', 'electric SUV', 'large SUV', 'off-road SUV', 'small SUV', 'boxy luxury SUV', 'large luxury SUV'] },
+  { key: 'minivan', label: 'Minivan', prompt: 'a minivan', kinds: ['minivan'] },
+  { key: 'luxury', label: 'Luxury sedan', prompt: 'a luxury sedan', kinds: ['luxury sedan', 'ultra-luxury sedan', 'sport sedan', 'sports sedan', 'muscle sedan'] },
+  { key: 'sedan', label: 'Sedan', prompt: 'a sedan', kinds: ['sedan', 'electric sedan', 'compact car'] },
+  { key: 'hatch', label: 'Hatchback', prompt: 'a hatchback or small car', kinds: ['hatchback', 'electric hatchback', 'hybrid hatchback', 'boxy hatchback', 'small hatchback', 'small car', 'tiny city car'] },
+  { key: 'wagon', label: 'Wagon', prompt: 'a station wagon', kinds: ['wagon'] },
+];
+export const bodyOf = (c) => BODIES.findIndex((b) => b.kinds.includes(c.kind));
+export const bodyPrompt = (b) => `a photo of ${b.prompt}.`;
+
+// Is it a real car at all? Cartoons, toys, drawings and game renders get no price.
+export const REALITY = [
+  { key: 'real', says: '', prompt: 'a real photo of a car on the road.' },
+  { key: 'real', says: '', prompt: 'a photo of a parked car.' },
+  { key: 'cartoon', says: 'a cartoon', prompt: 'a cartoon car from an animated movie with eyes and a face.' },
+  { key: 'toy', says: 'a toy or model car', prompt: 'a toy car or a small die-cast model car.' },
+  { key: 'drawing', says: 'a drawing', prompt: 'a drawing, sketch or illustration of a car.' },
+  { key: 'game', says: 'a video game render', prompt: 'a screenshot of a car in a video game.' },
+];
 
 // Rough "which generation is this" buckets. CLIP picks one per car.
 const ERAS = [[2023, NOW], [2018, 2022], [2013, 2017], [2008, 2012], [2000, 2007], [1990, 1999]];
@@ -22,7 +56,7 @@ export function erasFor(c) {
   }
   return out;
 }
-export const eraPrompt = (c, [a, b]) => `a photo of a ${Math.round((a + b) / 2)} ${carName(c)}`;
+export const eraPrompt = (c, [a, b]) => `a photo of a ${Math.round((a + b) / 2)} ${carName(c)}.`;
 
 // What CLIP is asked about the paint and body, and the grade each answer maps to.
 export const CONDITIONS = [
@@ -63,3 +97,37 @@ export function estimate(car, years, grade) {
   return { low: round(lo), high: round(hi), mid: round(Math.sqrt(lo * hi)) };
 }
 export const money = (v) => '$' + Math.round(v).toLocaleString('en-US');
+
+// ---------- how sure are we? ----------
+// CLIP always picks *something*. This turns its raw scores into an honest answer:
+//   exact  – one model clearly wins: name it.
+//   make   – the brand is clear but not the model: "Toyota · model unsure".
+//   body   – only the shape is clear: "SUV", priced across every SUV we know.
+//   unreal – a cartoon, toy, drawing or game render: no price.
+export function describe(r) {
+  if (r.unreal) return { tier: 'unreal', says: r.unreal };
+  const [a, b] = r.guesses;
+  const car = CARS[a.i];
+  if (a.p >= 0.4 && a.p >= 2 * (b?.p ?? 0)) return { tier: 'exact', car, p: a.p };
+  const mk = r.makes[0];
+  if (mk && mk.p >= 0.5) {
+    const pool = r.guesses.filter((g) => CARS[g.i].make === mk.make);
+    return { tier: 'make', make: mk.make, p: mk.p, pool };
+  }
+  const bi = r.body.indexOf(Math.max(...r.body));
+  return { tier: 'body', body: BODIES[bi], p: r.body[bi], pool: CARS.map((c, i) => i).filter((i) => bodyOf(CARS[i]) === bi) };
+}
+
+// Price for a group of possible cars: the 20th to 80th percentile of their estimates,
+// so one Ferrari among the SUVs can't drag the whole range up.
+export function estimateMany(indices, years, grade) {
+  const mids = indices.map((i) => {
+    const c = CARS[i];
+    const span = years && c.from <= years[1] && (c.to ?? NOW) >= years[0] ? years : [Math.max(c.from, NOW - 8), Math.min(c.to ?? NOW, NOW)];
+    return estimate(c, span, grade);
+  }).sort((x, y) => x.mid - y.mid);
+  if (!mids.length) return null;
+  const q = (f) => mids[Math.min(mids.length - 1, Math.floor(f * mids.length))];
+  const low = q(0.2).low, high = q(0.8).high;
+  return { low, high, mid: round(Math.sqrt(low * high)) };
+}

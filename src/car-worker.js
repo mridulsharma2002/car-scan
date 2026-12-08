@@ -1,28 +1,30 @@
 // Runs the AI off the main thread so the camera and the HUD stay smooth.
-// Three steps per photo:
-//   1. find and cut out every vehicle (segmentation)
-//   2. ask CLIP which car on our list it looks most like, and roughly which years
-//   3. ask CLIP what shape it is in
-// Models are fetched from Hugging Face the first time and cached by the browser.
-// Everything runs on WebAssembly (CPU): slower than a GPU, but it behaves the same everywhere.
+// Per photo:
+//   1. find every vehicle (DETR boxes) and trace its outline (SlimSAM)
+//   2. ask CLIP which car on our list it looks most like, which years, what shape it is in,
+//      what body style it is, and whether it is a real car at all (not a cartoon or a toy)
+// Models are fetched the first time and cached by the browser. Everything runs on
+// WebAssembly (CPU): slower than a GPU, but it behaves the same everywhere.
+//
+// Memory: a phone browser kills a tab that uses too much. So on phones ("low memory" mode)
+// only ONE model is ever alive at a time: load it from the browser cache, use it, free it.
+// Slower per scan, but it is the difference between working and crashing.
 import {
   env, pipeline, AutoModel, AutoTokenizer, AutoProcessor, SamModel,
   CLIPTextModelWithProjection, CLIPVisionModelWithProjection, RawImage, Tensor,
 } from '@huggingface/transformers';
-import { CARS, CONDITIONS, carPrompt, erasFor, eraPrompt } from './catalog.js';
+import { CARS, CONDITIONS, BODIES, REALITY, carPrompts, bodyPrompt, erasFor, eraPrompt } from './catalog.js';
 
-// Finding the car is two models: DETR draws a box round every vehicle, then SlimSAM
-// traces the exact outline inside each box. (DETR's panoptic mode was tried first and
-// missed obvious cars on bright, open backgrounds; boxes + SAM is far more reliable.)
 const DET_MODEL = 'Xenova/detr-resnet-50'; // Apache-2.0, ~45 MB quantized
 const SAM_MODEL = 'Xenova/slimsam-77-uniform'; // Apache-2.0, ~10 MB quantized
 const CLIP_MODEL = 'Xenova/clip-vit-base-patch32'; // MIT, ~150 MB quantized (text + vision)
 // Optional: a YOLO-seg ONNX exported by notebooks/train_car_scanner.ipynb.
-// If public/models/car-seg/config.json exists, it replaces DETR (smaller and much faster).
+// If public/models/car-seg/config.json exists, it replaces DETR + SAM.
 const LOCAL_SEG = 'car-seg';
 const VEHICLES = new Set(['car', 'truck']); // COCO calls pickups "truck"
 let maxCars = 8; // the page lowers this on phones
 let lite = false; // after a crash: skip the outline tracer and use plain boxes
+let lowMem = false; // phones: one model in memory at a time
 
 env.allowLocalModels = false;
 // On the deployed site, models come through our own /hf/ pass-through (see worker/index.js),
@@ -30,14 +32,35 @@ env.allowLocalModels = false;
 if (!/^(localhost|127\.0\.0\.1)$/.test(self.location.hostname)) env.remoteHost = self.location.origin + '/hf/';
 
 let seg = null; // { kind: 'detr' | 'yolo', ... }
-let tokenizer, textModel, processor, visionModel;
-let carEmb = null, condEmb = null;
+let carEmb = null, condEmb = null, bodyEmb = null, realEmb = null;
 const eraEmb = new Map();
 
 const post = (m, t) => self.postMessage(m, t || []);
 const progress = (p) => {
   if (p.status === 'progress' && p.total) post({ type: 'progress', file: `${p.name}/${p.file}`, loaded: p.loaded, total: p.total });
 };
+
+// ---------- model manager ----------
+const Q8 = { device: 'wasm', dtype: 'q8', progress_callback: progress };
+const LOADERS = {
+  det: () => pipeline('object-detection', DET_MODEL, Q8),
+  sam: () => SamModel.from_pretrained(SAM_MODEL, Q8),
+  samProc: () => AutoProcessor.from_pretrained(SAM_MODEL, { progress_callback: progress }),
+  clipProc: () => AutoProcessor.from_pretrained(CLIP_MODEL, { progress_callback: progress }),
+  vision: () => CLIPVisionModelWithProjection.from_pretrained(CLIP_MODEL, Q8),
+};
+const HEAVY = new Set(['det', 'sam', 'vision']); // the ones worth freeing on a phone
+const live = {};
+async function use(name) {
+  if (!live[name]) live[name] = await LOADERS[name]();
+  return live[name];
+}
+async function done(name) {
+  if (!lowMem || !HEAVY.has(name) || !live[name]) return;
+  const m = live[name];
+  delete live[name];
+  try { await m.dispose?.(); } catch { /* already gone */ }
+}
 
 // ---------- loading ----------
 async function findLocalSeg() {
@@ -51,37 +74,21 @@ async function findLocalSeg() {
   }
 }
 
-async function loadSeg() {
-  const cfg = await findLocalSeg();
-  if (cfg) {
-    post({ type: 'stage', text: 'Loading your YOLO car finder…' });
-    env.allowLocalModels = true;
-    env.allowRemoteModels = false;
-    try {
-      const model = await AutoModel.from_pretrained(LOCAL_SEG, { device: 'wasm', dtype: 'fp32', progress_callback: progress });
-      const ids = Object.entries(cfg.id2label).filter(([, n]) => VEHICLES.has(n)).map(([i]) => +i);
-      if (!ids.length) throw new Error('the local model has no car or truck class');
-      seg = { kind: 'yolo', model, ids, names: cfg.id2label, size: cfg.imgsz || 640 };
-      return;
-    } catch (err) {
-      // A broken local model should not take the whole app down: fall back to DETR.
-      post({ type: 'note', text: 'Local YOLO model failed, using DETR: ' + String(err?.message || err) });
-    } finally {
-      env.allowLocalModels = false;
-      env.allowRemoteModels = true;
-    }
+async function loadYolo(cfg) {
+  env.allowLocalModels = true;
+  env.allowRemoteModels = false;
+  try {
+    const model = await AutoModel.from_pretrained(LOCAL_SEG, { device: 'wasm', dtype: 'fp32', progress_callback: progress });
+    const ids = Object.entries(cfg.id2label).filter(([, n]) => VEHICLES.has(n)).map(([i]) => +i);
+    if (!ids.length) throw new Error('the local model has no car or truck class');
+    seg = { kind: 'yolo', model, ids, names: cfg.id2label, size: cfg.imgsz || 640 };
+  } finally {
+    env.allowLocalModels = false;
+    env.allowRemoteModels = true;
   }
-  post({ type: 'stage', text: 'Loading the car finder…' });
-  const opts = { device: 'wasm', dtype: 'q8', progress_callback: progress };
-  const det = await pipeline('object-detection', DET_MODEL, opts);
-  if (lite) { seg = { kind: 'detr', det }; return; }
-  post({ type: 'stage', text: 'Loading the outline tracer…' });
-  const sam = await SamModel.from_pretrained(SAM_MODEL, opts);
-  const samProc = await AutoProcessor.from_pretrained(SAM_MODEL, { progress_callback: progress });
-  seg = { kind: 'detr', det, sam, samProc };
 }
 
-async function embedText(texts) {
+async function embedText(tokenizer, textModel, texts) {
   const out = [];
   for (let i = 0; i < texts.length; i += 16) {
     const inputs = tokenizer(texts.slice(i, i + 16), { padding: true, truncation: true });
@@ -95,48 +102,75 @@ async function embedText(texts) {
 
 // The sentences CLIP compares photos against never change, so their embeddings are worked out
 // once, saved in the browser's cache, and the ~60 MB text half of CLIP is never loaded again.
-// On a phone that is the difference between fitting in memory and the tab being killed.
-const EMB_KEY = '/car-scan-text-embeddings-v1-' + CARS.length;
+const EMB_KEY = '/car-scan-text-embeddings-v2-' + CARS.length;
 async function textEmbeddings() {
-  const prompts = [
-    ...CARS.map(carPrompt),
-    ...CONDITIONS.map((c) => c.prompt),
-    ...CARS.flatMap((c) => erasFor(c).map((e) => eraPrompt(c, e))),
+  // Each target is a list of sentences averaged into one vector.
+  const targets = [
+    ...CARS.map(carPrompts),
+    ...CONDITIONS.map((c) => [c.prompt]),
+    ...CARS.flatMap((c) => erasFor(c).map((e) => [eraPrompt(c, e)])),
+    ...BODIES.map((b) => [bodyPrompt(b)]),
+    ...REALITY.map((r) => [r.prompt]),
   ];
+  const D = 512;
   let flat = null;
   try {
     const hit = await (await caches.open('car-scan')).match(EMB_KEY);
     if (hit) flat = new Float32Array(await hit.arrayBuffer());
   } catch { /* no Cache Storage (private mode): just recompute */ }
-  if (!flat || flat.length !== prompts.length * 512) {
+  if (!flat || flat.length !== targets.length * D) {
     post({ type: 'stage', text: `Teaching it ${CARS.length} cars (first time only)…` });
-    tokenizer = await AutoTokenizer.from_pretrained(CLIP_MODEL, { progress_callback: progress });
-    textModel = await CLIPTextModelWithProjection.from_pretrained(CLIP_MODEL, { device: 'wasm', dtype: 'q8', progress_callback: progress });
-    const embs = await embedText(prompts);
-    await textModel.dispose?.();
-    textModel = tokenizer = null;
-    flat = new Float32Array(prompts.length * 512);
-    embs.forEach((e, i) => flat.set(e, i * 512));
+    const tokenizer = await AutoTokenizer.from_pretrained(CLIP_MODEL, { progress_callback: progress });
+    const textModel = await CLIPTextModelWithProjection.from_pretrained(CLIP_MODEL, Q8);
+    const sentences = targets.flat();
+    const embs = await embedText(tokenizer, textModel, sentences);
+    try { await textModel.dispose?.(); } catch { /* fine */ }
+    flat = new Float32Array(targets.length * D);
+    let k = 0;
+    targets.forEach((t, i) => {
+      const avg = new Float32Array(D);
+      for (let j = 0; j < t.length; j++, k++) for (let d = 0; d < D; d++) avg[d] += embs[k][d];
+      flat.set(unit(avg), i * D);
+    });
     try { await (await caches.open('car-scan')).put(EMB_KEY, new Response(flat.buffer.slice(0))); } catch { /* fine */ }
   }
-  const row = (i) => flat.subarray(i * 512, (i + 1) * 512);
+  const row = (i) => flat.subarray(i * D, (i + 1) * D);
   let k = 0;
   carEmb = CARS.map(() => row(k++));
   condEmb = CONDITIONS.map(() => row(k++));
   CARS.forEach((c, i) => eraEmb.set(i, erasFor(c).map(() => row(k++))));
+  bodyEmb = BODIES.map(() => row(k++));
+  realEmb = REALITY.map(() => row(k++));
 }
 
 async function load(opts = {}) {
   try {
     lite = !!opts.lite;
+    lowMem = !!opts.lowMem || lite;
     if (opts.maxCars) maxCars = opts.maxCars;
+    if (lowMem) env.backends.onnx.wasm.numThreads = 1;
     // Text first, then throw that model away, so it never sits in memory next to the others.
     await textEmbeddings();
-    await loadSeg();
-    post({ type: 'stage', text: 'Loading the car expert (CLIP)…' });
-    processor = await AutoProcessor.from_pretrained(CLIP_MODEL, { progress_callback: progress });
-    visionModel = await CLIPVisionModelWithProjection.from_pretrained(CLIP_MODEL, { device: 'wasm', dtype: 'q8', progress_callback: progress });
-    post({ type: 'ready', segmenter: seg.kind, lite });
+    const cfg = await findLocalSeg();
+    if (cfg) {
+      post({ type: 'stage', text: 'Loading your YOLO car finder…' });
+      try { await loadYolo(cfg); } catch (err) { post({ type: 'note', text: 'Local YOLO model failed, using DETR: ' + String(err?.message || err) }); }
+    }
+    if (!seg) seg = { kind: 'detr' };
+    // Download (or open from cache) each model once now, so the first scan does not wait and a
+    // broken download shows up here rather than mid-scan. On phones each is freed right away.
+    const steps = [
+      ...(seg.kind === 'detr' ? [['det', 'Loading the car finder…']] : []),
+      ...(seg.kind === 'detr' && !lite ? [['sam', 'Loading the outline tracer…'], ['samProc', '']] : []),
+      ['clipProc', ''],
+      ['vision', 'Loading the car expert (CLIP)…'],
+    ];
+    for (const [name, text] of steps) {
+      if (text) post({ type: 'stage', text });
+      await use(name);
+      await done(name);
+    }
+    post({ type: 'ready', segmenter: seg.kind, lite, lowMem });
   } catch (err) {
     post({ type: 'error', message: String(err?.message || err) });
   }
@@ -189,23 +223,42 @@ function iouBox(a, b) {
 
 async function segmentDetr(image) {
   const { width: w, height: h } = image;
-  const raw = await seg.det(image, { threshold: 0.5, percentage: false });
+  const det = await use('det');
+  const raw = await det(image, { threshold: 0.5, percentage: false });
+  await done('det');
   // DETR often reports one vehicle as both "car" and "truck": keep the most confident box.
   const boxes = [];
+  let tiny = 0; // vehicles found but too small (far away) to say anything useful about
   for (const d of raw.filter((d) => VEHICLES.has(d.label)).sort((a, b) => b.score - a.score)) {
-    const b = [d.box.xmin, d.box.ymin, d.box.xmax, d.box.ymax].map(Math.round);
-    if ((b[2] - b[0]) * (b[3] - b[1]) < w * h * 0.012) continue;
+    const b = [
+      Math.max(0, Math.round(d.box.xmin)), Math.max(0, Math.round(d.box.ymin)),
+      Math.min(w - 1, Math.round(d.box.xmax)), Math.min(h - 1, Math.round(d.box.ymax)),
+    ];
+    if ((b[2] - b[0]) * (b[3] - b[1]) < w * h * 0.012) { tiny++; continue; }
     if (boxes.some((k) => iouBox(k.b, b) > 0.6)) continue;
     boxes.push({ b, label: d.label, score: d.score });
     if (boxes.length === maxCars) break;
   }
-  if (!boxes.length) return [];
+  if (!boxes.length) return { found: [], tiny };
   const boxMask = (k) => {
     const mask = new Uint8Array(w * h);
     for (let y = k.b[1]; y <= k.b[3]; y++) mask.fill(255, y * w + k.b[0], y * w + k.b[2] + 1);
     return { label: k.label, score: k.score, mask, ...boxOf(mask, w, h) };
   };
-  if (!seg.sam) return boxes.map(boxMask);
+  if (lite) return { found: boxes.map(boxMask), tiny };
+  try {
+    return { found: await traceOutlines(image, boxes, boxMask), tiny };
+  } catch (err) {
+    // The outline is a nice-to-have: if SAM fails (often memory on a phone), keep the boxes.
+    await done('sam');
+    post({ type: 'note', text: 'Outline tracer failed, using boxes: ' + String(err?.message || err) });
+    return { found: boxes.map(boxMask), tiny };
+  }
+}
+
+async function traceOutlines(image, boxes, boxMask) {
+  const { width: w, height: h } = image;
+  const sam = await use('sam'), samProc = await use('samProc');
 
   // One SAM pass for the whole photo. This ONNX build of SlimSAM ignores box prompts, so each car
   // is described by 5 points in a cross over the middle of its box. (A single centre point made
@@ -215,12 +268,12 @@ async function segmentDetr(image) {
     const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2, bw = b[2] - b[0], bh = b[3] - b[1];
     return [[cx - bw * 0.25, cy], [cx, cy], [cx + bw * 0.25, cy], [cx, cy - bh * 0.2], [cx, cy + bh * 0.2]];
   };
-  const inputs = await seg.samProc(image, {
+  const inputs = await samProc(image, {
     input_points: [boxes.map((k) => cross(k.b))],
     input_labels: [boxes.map(() => [1, 1, 1, 1, 1])],
   });
-  const emb = await seg.sam.get_image_embeddings(inputs);
-  const out = await seg.sam({ ...emb, input_points: inputs.input_points, input_labels: inputs.input_labels });
+  const emb = await sam.get_image_embeddings(inputs);
+  const out = await sam({ ...emb, input_points: inputs.input_points, input_labels: inputs.input_labels });
   // SAM offers 3 outlines per car. Keep only the one it rates best *before* scaling up to photo
   // size: scaling all of them made several full-size float masks per car, too much for a phone.
   const [, B, K, mh, mw] = out.pred_masks.dims;
@@ -231,7 +284,7 @@ async function segmentDetr(image) {
     for (let j = 1; j < K; j++) if (iou[i * K + j] > iou[i * K + best]) best = j;
     pick.set(low.subarray((i * K + best) * mh * mw, (i * K + best + 1) * mh * mw), i * mh * mw);
   }
-  const masks = (await seg.samProc.post_process_masks(new Tensor('float32', pick, [1, B, 1, mh, mw]), inputs.original_sizes, inputs.reshaped_input_sizes))[0];
+  const masks = (await samProc.post_process_masks(new Tensor('float32', pick, [1, B, 1, mh, mw]), inputs.original_sizes, inputs.reshaped_input_sizes))[0];
   const n = w * h, src = masks.data;
 
   const found = [];
@@ -248,6 +301,7 @@ async function segmentDetr(image) {
   });
   emb.image_embeddings?.dispose?.();
   emb.image_positional_embeddings?.dispose?.();
+  await done('sam');
   return found;
 }
 
@@ -325,46 +379,71 @@ async function segmentYolo(image) {
     const bb = boxOf(mask, w, h);
     if (bb.area) found.push({ label: seg.names[c.cls], score: c.score, mask, ...bb });
   }
-  return found;
+  return { found, tiny: 0 };
 }
 
-// ---------- steps 2 and 3: CLIP ----------
-async function identify(image, box) {
+// ---------- step 2: CLIP ----------
+async function identifyAll(image, found) {
   const { width: w, height: h } = image;
-  const padX = (box[2] - box[0]) * 0.06, padY = (box[3] - box[1]) * 0.06;
-  const crop = await image.clone().crop([
-    Math.max(0, Math.floor(box[0] - padX)), Math.max(0, Math.floor(box[1] - padY)),
-    Math.min(w - 1, Math.ceil(box[2] + padX)), Math.min(h - 1, Math.ceil(box[3] + padY)),
-  ]);
-  const { image_embeds } = await visionModel(await processor(crop));
-  const img = unit(image_embeds.data);
+  const processor = await use('clipProc');
+  const vision = await use('vision');
+  const out = [];
+  for (const f of found) {
+    const box = f.box;
+    const padX = (box[2] - box[0]) * 0.06, padY = (box[3] - box[1]) * 0.06;
+    const crop = await image.clone().crop([
+      Math.max(0, Math.floor(box[0] - padX)), Math.max(0, Math.floor(box[1] - padY)),
+      Math.min(w - 1, Math.ceil(box[2] + padX)), Math.min(h - 1, Math.ceil(box[3] + padY)),
+    ]);
+    const { image_embeds } = await vision(await processor(crop));
+    const img = unit(image_embeds.data);
+    image_embeds.dispose?.();
 
-  const p = softmaxSim(img, carEmb);
-  const guesses = p.map((v, i) => ({ i, p: v })).sort((a, b) => b.p - a.p).slice(0, 3);
+    const p = softmaxSim(img, carEmb);
+    const guesses = p.map((v, i) => ({ i, p: v })).sort((a, b) => b.p - a.p).slice(0, 6);
+    // How sure are we of the brand? Add up every model of each make.
+    const byMake = {};
+    p.forEach((v, i) => { byMake[CARS[i].make] = (byMake[CARS[i].make] || 0) + v; });
+    const makes = Object.entries(byMake).map(([make, v]) => ({ make, p: v })).sort((a, b) => b.p - a.p).slice(0, 3);
 
-  const car = CARS[guesses[0].i];
-  const eras = erasFor(car);
-  const ep = softmaxSim(img, eraEmb.get(guesses[0].i));
-  const ei = ep.indexOf(Math.max(...ep));
+    const eras = erasFor(CARS[guesses[0].i]);
+    const ep = softmaxSim(img, eraEmb.get(guesses[0].i));
+    const ei = ep.indexOf(Math.max(...ep));
 
-  return { guesses, years: eras[ei], yearsP: ep[ei], cond: softmaxSim(img, condEmb) };
+    // Real car, or a cartoon / toy / drawing / game render?
+    const rp = softmaxSim(img, realEmb);
+    const kinds = {};
+    rp.forEach((v, i) => { kinds[REALITY[i].key] = (kinds[REALITY[i].key] || 0) + v; });
+    const fake = Object.entries(kinds).filter(([k]) => k !== 'real').sort((a, b) => b[1] - a[1])[0];
+    const unreal = fake && fake[1] > 0.6 ? REALITY.find((r) => r.key === fake[0]).says : '';
+
+    // Cut off by the edge of the photo? (Box touches two or more edges, or fills almost all of it.)
+    const edges = (box[0] <= 2) + (box[1] <= 2) + (box[2] >= w - 3) + (box[3] >= h - 3);
+    const cut = edges >= 2 && (box[2] - box[0]) * (box[3] - box[1]) > w * h * 0.25;
+
+    out.push({ guesses, makes, years: eras[ei], yearsP: ep[ei], cond: softmaxSim(img, condEmb), body: softmaxSim(img, bodyEmb), unreal, cut });
+  }
+  await done('vision');
+  return out;
 }
 
 // ---------- one photo ----------
 async function scan(m) {
   const t0 = performance.now();
   const image = new RawImage(m.rgba, m.w, m.h, 4).rgb();
-  let found = seg.kind === 'yolo' ? await segmentYolo(image) : await segmentDetr(image);
+  const res = seg.kind === 'yolo' ? await segmentYolo(image) : await segmentDetr(image);
   // Ignore specks (cars far down the street), biggest first.
-  found = found.filter((f) => f.area > m.w * m.h * 0.012).sort((a, b) => b.area - a.area).slice(0, maxCars);
+  let found = res.found.filter((f) => f.area > m.w * m.h * 0.012);
+  const tiny = res.tiny + res.found.length - found.length;
+  found = found.sort((a, b) => b.area - a.area).slice(0, maxCars);
   const tSeg = performance.now() - t0;
   post(
-    { type: 'masks', id: m.id, w: m.w, h: m.h, ms: tSeg, cars: found.map((f) => ({ label: f.label, score: f.score, box: f.box, mask: f.mask })) },
+    { type: 'masks', id: m.id, w: m.w, h: m.h, ms: tSeg, tiny, cars: found.map((f) => ({ label: f.label, score: f.score, box: f.box, mask: f.mask })) },
     found.map((f) => f.mask.buffer),
   );
-  for (let i = 0; i < found.length; i++) {
-    const r = await identify(image, found[i].box);
-    post({ type: 'car', id: m.id, index: i, ...r });
+  if (found.length) {
+    const results = await identifyAll(image, found);
+    results.forEach((r, i) => post({ type: 'car', id: m.id, index: i, ...r }));
   }
   post({ type: 'done', id: m.id, ms: performance.now() - t0, segMs: tSeg, count: found.length });
 }
@@ -377,7 +456,10 @@ self.onmessage = async (e) => {
     try {
       await scan(m);
     } catch (err) {
-      post({ type: 'fail', id: m.id, message: String(err?.message || err) });
+      const msg = String(err?.message || err);
+      // Free everything so the next try has the best chance.
+      for (const k of Object.keys(live)) { try { await live[k].dispose?.(); } catch { /* */ } delete live[k]; }
+      post({ type: 'fail', id: m.id, message: msg, memory: /memory|allocat|RangeError|OOM|bad_alloc/i.test(msg) });
     }
   }
 };
