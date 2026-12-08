@@ -19,7 +19,7 @@ Everything runs in your browser. A segmentation model outlines the car, CLIP gue
 ## How it works
 
 1. **Freeze a frame.** The photo is shrunk to at most 960 px and handed to a Web Worker, so the page stays smooth.
-2. **Find the car.** [DETR ResNet-50 panoptic](https://huggingface.co/Xenova/detr-resnet-50-panoptic) (Apache-2.0) labels every pixel. Pixels labelled `car` or `truck` become the mask, which is drawn as the glowing outline.
+2. **Find the car.** [DETR ResNet-50 panoptic](https://huggingface.co/Xenova/detr-resnet-50-panoptic) (Apache-2.0) labels every pixel. Pixels labelled `car` or `truck` become the mask, which is drawn as the outline over the photo.
 3. **Name it.** The car is cropped out and given to [CLIP ViT-B/32](https://huggingface.co/Xenova/clip-vit-base-patch32) (MIT). CLIP turns the picture and a sentence like "a photo of a Honda Civic, a compact car" into lists of numbers and measures how close they are. The closest of 102 cars wins, and the percentage is how far ahead it was.
 4. **Guess the years.** Same trick, with sentences like "a photo of a 2015 Honda Civic" for a few year ranges.
 5. **Grade it.** Same trick again with seven sentences (spotless, clean, dirty, scratched, dented, rusty, wrecked), mapped to Excellent / Good / Fair / Rough / Salvage.
